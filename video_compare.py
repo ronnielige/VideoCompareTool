@@ -559,7 +559,7 @@ class VideoListItemWidget(QWidget):
         super().__init__(parent)
         self.path = str(path)
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(6, 3, 2, 3)
+        lay.setContentsMargins(6, 4, 4, 4)   # 上下 4px: 勾选框边框不贴边
         lay.setSpacing(6)
         self.checkbox = QCheckBox(Path(path).name)
         self.checkbox.setChecked(checked)
@@ -1597,6 +1597,7 @@ class CompareWindow(QMainWindow):
             item = QListWidgetItem()
             item.setData(Qt.UserRole, str(p))
             w = VideoListItemWidget(p, checked=False)
+            item.setSizeHint(w.sizeHint())   # 行高跟随内容, 否则勾选框底边被裁掉
             w.removeClicked.connect(self._remove_video_item)
             w.checkbox.toggled.connect(lambda _c, it=item: self.on_video_checked(it))
             self.videos.append(w)
@@ -1656,6 +1657,7 @@ class CompareWindow(QMainWindow):
         for w in self.videos:
             item = QListWidgetItem()
             item.setData(Qt.UserRole, w.path)
+            item.setSizeHint(w.sizeHint())   # 同 add_paths: 行高跟随内容
             self.video_list.addItem(item)
             self.video_list.setItemWidget(item, w)
         self.video_list.blockSignals(False)
