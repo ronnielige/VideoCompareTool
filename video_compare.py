@@ -558,13 +558,17 @@ class VideoListItemWidget(QWidget):
     def __init__(self, path, checked=True, parent=None):
         super().__init__(parent)
         self.path = str(path)
+        self._full_name = Path(path).name
         lay = QHBoxLayout(self)
         lay.setContentsMargins(6, 4, 4, 4)   # 上下 4px: 勾选框边框不贴边
         lay.setSpacing(6)
-        self.checkbox = QCheckBox(Path(path).name)
+        self.checkbox = QCheckBox(self._full_name)
         self.checkbox.setChecked(checked)
         self.checkbox.setCursor(Qt.PointingHandCursor)
         self.checkbox.setToolTip('勾选 = 参与对比分屏')
+        # 允许勾选框被压缩到比文字更窄: 文件名再长 ✕ 也固定在最右可见,
+        # 超宽部分由 resizeEvent 中段省略号截断
+        self.checkbox.setMinimumWidth(1)
         # 悬浮显示完整绝对路径(文件名可能被截断)
         self.setToolTip(self.path)
         self.checkbox.setToolTip(self.path + '\n\n勾选 = 参与对比分屏')
@@ -576,6 +580,15 @@ class VideoListItemWidget(QWidget):
         btn.setToolTip('从列表移除该视频')
         btn.clicked.connect(lambda: self.removeClicked.emit(self))
         lay.addWidget(btn)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        # 勾选框文字中段省略, 避免文字把 ✕ 挤出可视区
+        fm = QFontMetrics(self.checkbox.font())
+        avail = self.checkbox.width() - 15 - 6 - 4
+        t = fm.elidedText(self._full_name, Qt.ElideMiddle, max(24, avail))
+        if t != self.checkbox.text():
+            self.checkbox.setText(t)
 
 
 class VideoList(QListWidget):
@@ -1597,7 +1610,8 @@ class CompareWindow(QMainWindow):
             item = QListWidgetItem()
             item.setData(Qt.UserRole, str(p))
             w = VideoListItemWidget(p, checked=False)
-            item.setSizeHint(w.sizeHint())   # 行高跟随内容, 否则勾选框底边被裁掉
+            item.setSizeHint(QSize(1, w.sizeHint().height()))
+            # 宽度给最小值 1: 行宽自动取可视宽度, 文件名再长 ✕ 也固定在行最右
             w.removeClicked.connect(self._remove_video_item)
             w.checkbox.toggled.connect(lambda _c, it=item: self.on_video_checked(it))
             self.videos.append(w)
@@ -1657,7 +1671,7 @@ class CompareWindow(QMainWindow):
         for w in self.videos:
             item = QListWidgetItem()
             item.setData(Qt.UserRole, w.path)
-            item.setSizeHint(w.sizeHint())   # 同 add_paths: 行高跟随内容
+            item.setSizeHint(QSize(1, w.sizeHint().height()))   # 同 add_paths
             self.video_list.addItem(item)
             self.video_list.setItemWidget(item, w)
         self.video_list.blockSignals(False)
