@@ -2096,6 +2096,12 @@ class CompareWindow(QMainWindow):
             p._status = "ready"
             p.source.request_seek(targets[p.idx], gen)
         self._step_targets = dict(targets)   # 步进基准: 最近请求的目标帧
+        # 进度条同步: _on_tick 只在播放中跑, 帧步进/暂停态 seek 必须在这里
+        # 手动同步, 否则滑块不动
+        for s in (self.slider, self.slider_fs):
+            s.blockSignals(True)
+            s.setValue(int(self._clock_t * 1000))
+            s.blockSignals(False)
         self._update_time_label()
         # seek 等待提示: 300ms 后仍未完成就弹浮窗 (连续 seek 会重置计时)
         self._seek_tip_t0 = time.monotonic()
