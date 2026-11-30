@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (
 
 APP_NAME = "视频对比工具"
 APP_VERSION = "1.0.0.1"     # 重大更新后由用户指定升级
-TOOL_BUILD = "v22.19"       # 内部迭代号: 显示在窗口标题, 便于确认安装的是新构建
+TOOL_BUILD = "v22.20"       # 内部迭代号: 显示在窗口标题, 便于确认安装的是新构建
 MAX_PANES = 9
 LOW_MEM_THRESHOLD_MB = 500   # 系统可用内存低于此值时新分屏暂不自动加载(等用户强行加载)
 FRAME_CACHE = 3          # 每路帧缓存上限(播放时解码线程领先上限)
@@ -2316,6 +2316,15 @@ class CompareWindow(QMainWindow):
                 self.panes.append(pane)
                 meta = ok_metas[i]
                 self.metas.append(meta)
+                # 先把分屏放进布局(分割模式则隐藏), 再做加载分支 ——
+                # 加载失败/内存不足时用 continue 跳过后续步骤, 分屏仍须可见,
+                # 否则错误提示与"强行加载"按钮根本没机会显示 (v22.16 缩进回归)
+                r, c = divmod(i, cols)
+                if split:
+                    # 分割模式: 分屏隐藏不显示, 只负责解码与帧缓存
+                    pane.hide()
+                else:
+                    self.pane_layout.addWidget(pane, r, c)
                 if meta is None:
                     pane._status = "error"
                     pane._err = "无法打开视频"
@@ -2336,12 +2345,6 @@ class CompareWindow(QMainWindow):
                 src.hwStarted.connect(self._on_hw_started)
                 pane.set_source(src, meta)
                 pane.hoverMoved.connect(self.on_hover_moved)
-                r, c = divmod(i, cols)
-            if split:
-                # 分割模式: 分屏隐藏不显示, 只负责解码与帧缓存
-                pane.hide()
-            else:
-                self.pane_layout.addWidget(pane, r, c)
             if split:
                 self._wipe_pane = WipePane(self.panes[0], self.panes[1],
                                            self.vs, self.step, self.pane_host)
