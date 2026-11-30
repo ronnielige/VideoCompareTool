@@ -1498,6 +1498,7 @@ class CompareWindow(QMainWindow):
             ' padding: 8px 14px; font-size: 13px; }')
         self._seek_tip.setVisible(False)
         self._seek_tip_t0 = 0.0
+        self._seek_tip_kind = 'seek'               # 浮窗类型: seek / play
         self._seek_tip_timer = QTimer(self)       # 延迟弹出 (300ms 内完成不闪窗)
         self._seek_tip_timer.setSingleShot(True)
         self._seek_tip_timer.setInterval(300)
@@ -1505,6 +1506,12 @@ class CompareWindow(QMainWindow):
         self._seek_tip_anim = QTimer(self)        # 已等待时长刷新
         self._seek_tip_anim.setInterval(250)
         self._seek_tip_anim.timeout.connect(self._update_seek_tip)
+        # 播放启动等待: 按播放后画面迟迟不动(解码起步慢/慢一路拖时钟)时提示
+        self._play_pending = False
+        self._play_tip_timer = QTimer(self)       # 延迟弹出 (300ms 内起来不闪窗)
+        self._play_tip_timer.setSingleShot(True)
+        self._play_tip_timer.setInterval(300)
+        self._play_tip_timer.timeout.connect(self._show_play_tip)
 
         # 播放时钟
         self._tick = QTimer(self)
@@ -1852,6 +1859,17 @@ class CompareWindow(QMainWindow):
         """seek 超过 300ms 未完成: 在当前可见进度条上方弹出等待提示。"""
         if self._barrier_pending is None:
             return
+        self._seek_tip_kind = 'seek'
+        self._show_wait_tip()
+
+    def _show_play_tip(self):
+        """按播放后画面迟迟不动: 同样在进度条旁弹出等待提示。"""
+        if not self._play_pending or not self.playing:
+            return
+        self._seek_tip_kind = 'play'
+        self._show_wait_tip()
+
+    def _show_wait_tip(self):
         self._update_seek_tip()
         sld = self.slider_fs if self._fs_mode else self.slider
         self._seek_tip.adjustSize()
@@ -1869,11 +1887,15 @@ class CompareWindow(QMainWindow):
 
     def _update_seek_tip(self):
         waited = time.monotonic() - self._seek_tip_t0
-        self._seek_tip.setText('⟳ 正在跳转, 请稍候… (已等待 %.1f 秒)' % waited)
+        if self._seek_tip_kind == 'play':
+            self._seek_tip.setText('⟳ 正在启动播放, 请稍候… (已等待 %.1f 秒)' % waited)
+        else:
+            self._seek_tip.setText('⟳ 正在跳转, 请稍候… (已等待 %.1f 秒)' % waited)
         self._seek_tip.adjustSize()
 
     def _hide_seek_tip(self):
         self._seek_tip_timer.stop()
+        self._play_tip_timer.stop()
         self._seek_tip_anim.stop()
         self._seek_tip.hide()
 
@@ -1992,6 +2014,10 @@ class CompareWindow(QMainWindow):
             p._play_t0 = self._clock_t   # 追帧过滤: 起步前旧帧不显示
             p.source.request_play(self._clock_t)
         self._tick.start()
+        # 播放启动等待提示: 画面真正动起来(_on_tick 有新帧)前, 超 300ms 弹浮窗
+        self._play_pending = True
+        self._seek_tip_t0 = time.monotonic()
+        self._play_tip_timer.start()
 
     def pause(self):
         if not self.playing:
@@ -2003,6 +2029,10 @@ class CompareWindow(QMainWindow):
         for p, m in self._active_panes():
             p._play_t0 = None
             p.source.mode = "idle"
+        self._play_pending = False
+        self._play_tip_timer.stop()
+        if self._seek_tip.isVisible() and self._seek_tip_kind == 'play':
+            self._hide_seek_tip()
 
     def seek_all(self, t):
         """所有视频 seek 到时间 t(暂停状态下)。
@@ -2114,6 +2144,12 @@ class CompareWindow(QMainWindow):
             if p.needs_frame(t) and p.source.mode == "idle" and p._status != "eof":
                 p.source.request_seek(t)
         if changed:
+            # 播放真正起来了: 收起启动等待浮窗
+            if self._play_pending:
+                self._play_pending = False
+                self._play_tip_timer.stop()
+                if self._seek_tip.isVisible() and self._seek_tip_kind == 'play':
+                    self._hide_seek_tip()
             # 同一 tick 内统一重绘: 所有分屏画面同帧切换(即使某路本 tick
             # 无新帧, 也与其他路一起重绘旧帧, 保持节奏一致)
             self._repaint_all()
