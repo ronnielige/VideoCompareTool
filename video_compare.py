@@ -1476,6 +1476,25 @@ class CompareWindow(QMainWindow):
         self._barrier_timer.timeout.connect(
             lambda: self._flush_display(keep_pending=True))
 
+        # ---- seek 等待浮窗: seek 超过 300ms 未完成时在进度条上方弹出,
+        # 提示"正在跳转 + 已等待时长", 避免长距离 seek(网络盘/粗粒度容器)
+        # 时用户以为软件卡死没反应。栅栏真正完成后隐藏 ----
+        self._seek_tip = QLabel(self)
+        self._seek_tip.setObjectName('seekTip')
+        self._seek_tip.setStyleSheet(
+            'QLabel#seekTip { background: rgba(30,34,42,235); color: #e8ecf2;'
+            ' border: 1px solid rgba(255,255,255,30); border-radius: 8px;'
+            ' padding: 8px 14px; font-size: 13px; }')
+        self._seek_tip.setVisible(False)
+        self._seek_tip_t0 = 0.0
+        self._seek_tip_timer = QTimer(self)       # 延迟弹出 (300ms 内完成不闪窗)
+        self._seek_tip_timer.setSingleShot(True)
+        self._seek_tip_timer.setInterval(300)
+        self._seek_tip_timer.timeout.connect(self._show_seek_tip)
+        self._seek_tip_anim = QTimer(self)        # 已等待时长刷新
+        self._seek_tip_anim.setInterval(250)
+        self._seek_tip_anim.timeout.connect(self._update_seek_tip)
+
         # 播放时钟
         self._tick = QTimer(self)
         self._tick.setInterval(15)
@@ -1745,6 +1764,35 @@ class CompareWindow(QMainWindow):
         self.statusBar().showMessage(
             '第 %d 路使用 GPU 硬解 (%s)' % (idx + 1, backend), 3000)
 
+    def _show_seek_tip(self):
+        """seek 超过 300ms 未完成: 在当前可见进度条上方弹出等待提示。"""
+        if self._barrier_pending is None:
+            return
+        self._update_seek_tip()
+        sld = self.slider_fs if self._fs_mode else self.slider
+        self._seek_tip.adjustSize()
+        x = sld.mapTo(self, sld.rect().center()).x() - self._seek_tip.width() // 2
+        x = max(4, min(x, self.width() - self._seek_tip.width() - 4))
+        top_y = sld.mapTo(self, sld.rect().topLeft()).y()
+        above_y = top_y - self._seek_tip.height() - 10
+        below_y = sld.mapTo(self, sld.rect().bottomLeft()).y() + 10
+        # 优先放进度条上方; 上方放不下(主窗口进度条贴顶)时挂下方
+        y = above_y if above_y >= 4 else below_y
+        self._seek_tip.move(x, max(4, y))
+        self._seek_tip.show()
+        self._seek_tip.raise_()
+        self._seek_tip_anim.start()
+
+    def _update_seek_tip(self):
+        waited = time.monotonic() - self._seek_tip_t0
+        self._seek_tip.setText('⟳ 正在跳转, 请稍候… (已等待 %.1f 秒)' % waited)
+        self._seek_tip.adjustSize()
+
+    def _hide_seek_tip(self):
+        self._seek_tip_timer.stop()
+        self._seek_tip_anim.stop()
+        self._seek_tip.hide()
+
     def _force_load_pane(self, idx, meta):
         """用户点「强行加载」: 忽略内存保护, 立即创建解码源并 seek 到当前时间。"""
         if not (0 <= idx < len(self.panes)):
@@ -1826,6 +1874,7 @@ class CompareWindow(QMainWindow):
         if not keep_pending:
             self._barrier_pending = None
             self._barrier_timer.stop()
+            self._hide_seek_tip()            # 栅栏完成: 收起 seek 等待浮窗
         for p, m in self._active_panes():
             p.display_at(self._clock_t)
         self._repaint_all()
@@ -1909,6 +1958,9 @@ class CompareWindow(QMainWindow):
             p.source.request_seek(targets[p.idx], gen)
         self._step_targets = dict(targets)   # 步进基准: 最近请求的目标帧
         self._update_time_label()
+        # seek 等待提示: 300ms 后仍未完成就弹浮窗 (连续 seek 会重置计时)
+        self._seek_tip_t0 = time.monotonic()
+        self._seek_tip_timer.start(300)
 
     def step(self, direction):
         """帧步进: 各路从自己的当前基准帧出发前进/后退一帧。
