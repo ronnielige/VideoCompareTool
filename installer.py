@@ -177,7 +177,7 @@ class InstallerWindow(QWidget):
         text_col.setSpacing(6)
         t1 = QLabel(APP_NAME)
         t1.setObjectName('bannerTitle')
-        t2 = QLabel('最多 6 路视频分屏同步播放 · 帧级时间戳对齐 · 缩放平移对比细节')
+        t2 = QLabel('最多 9 路视频分屏同步播放 · 帧级时间戳对齐 · 缩放平移对比细节')
         t2.setObjectName('bannerSub')
         text_col.addWidget(t1)
         text_col.addWidget(t2)
@@ -210,7 +210,7 @@ class InstallerWindow(QWidget):
         hint.setWordWrap(True)
         body.addWidget(hint)
 
-        feat = QLabel('✓  6 分屏同步播放    '
+        feat = QLabel('✓  9 分屏同步播放    '
                       '✓  进度条拖动全屏对齐    '
                       '✓  双击 适配/100% 切换    '
                       '✓  帧级步进对比')
