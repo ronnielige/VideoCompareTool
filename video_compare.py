@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QGridLayout, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QSlider, QFileDialog, QSizePolicy, QListWidget,
     QListWidgetItem, QCheckBox, QFrame, QSplitter, QStatusBar, QAbstractItemView,
-    QDialog, QTextBrowser, QStyle,
+    QDialog, QTextBrowser, QStyle, QToolTip,
 )
 
 APP_NAME = "视频对比工具"
@@ -517,6 +517,8 @@ class VideoPane(QWidget):
         self.setFocusPolicy(Qt.NoFocus)
         # paintEvent 每次都完整填满不透明背景, 免去与窗口底色的混合(与图片工具一致)
         self.setAttribute(Qt.WA_OpaquePaintEvent)
+        # 鼠标追踪: 悬浮到左上角视频名称上时浮窗显示绝对路径
+        self.setMouseTracking(True)
 
     # ---------- 资源管理 ----------
     def set_source(self, source, meta):
@@ -675,6 +677,7 @@ class VideoPane(QWidget):
             self._pan_from = ((cx, cy), ev.position())
 
     def mouseMoveEvent(self, ev):
+        self._hover_title_tooltip(ev.position())
         if self._press_pos is None or self._disp is None:
             return
         dx = ev.position().x() - self._press_pos.x()
@@ -690,6 +693,29 @@ class VideoPane(QWidget):
             self.vs.cx = pcx - (ev.position().x() - pm.x()) / zoom
             self.vs.cy = pcy - (ev.position().y() - pm.y()) / zoom
             self.vs.notify()
+
+    def _title_hit(self, pos):
+        """返回鼠标是否悬浮在左上角标题条的视频名称文字上。"""
+        if self.meta is None:
+            return False
+        name = self.meta["name"]
+        info = ("%dx%d %.2ffps" % (self.meta["width"], self.meta["height"],
+                                   self.meta["fps"])) if self.meta else ""
+        f = QFont(); f.setPointSize(9)
+        tw = QFontMetrics(f).horizontalAdvance("%s  %s" % (name, info)) + 12
+        return pos.y() <= 24 and pos.x() <= tw
+
+    def _hover_title_tooltip(self, pos):
+        tip = self.meta["path"] if (self._title_hit(pos) and self.meta) else ""
+        if self.toolTip() != tip:
+            self.setToolTip(tip)
+            if not tip:
+                QToolTip.hideText()
+
+    def leaveEvent(self, ev):
+        if self.toolTip():
+            self.setToolTip("")
+            QToolTip.hideText()
 
     def mouseReleaseEvent(self, ev):
         if self._press_pos is not None and not self._moved and self._disp is not None:
@@ -985,6 +1011,26 @@ class WipePane(QWidget):
         # 悬停: 分割线附近变左右分割光标
         self.setCursor(Qt.SplitHCursor if self._near_divider(ev.position())
                        else Qt.ArrowCursor)
+        self._hover_title_tooltip(ev.position())
+
+    def _hover_title_tooltip(self, pos):
+        """悬浮在 A(左上)/B(右上)标题条上时, 浮窗显示对应视频绝对路径。"""
+        f = QFont(); f.setPointSize(10)
+        fm = QFontMetrics(f)
+        W = self.width()
+        tip = ""
+        if pos.y() <= 22:
+            # 左半区匹配 A 标题、右半区匹配 B 标题, 避免长文件名横跨中线时误判
+            pt = self.pa if pos.x() < W / 2.0 else self.pb
+            if pt.meta is not None:
+                info = "%dx%d %.2ffps" % (pt.meta["width"], pt.meta["height"], pt.meta["fps"])
+                tw = fm.horizontalAdvance("%s  %s" % (pt.meta["name"], info)) + 12
+                if pos.x() <= tw or pos.x() >= W - tw:
+                    tip = pt.meta["path"]
+        if self.toolTip() != tip:
+            self.setToolTip(tip)
+            if not tip:
+                QToolTip.hideText()
 
     def mouseReleaseEvent(self, ev):
         # 单击(非拖动、非分割线)沿用分屏习惯: 右键=帧进, 左键=帧退
@@ -1008,6 +1054,9 @@ class WipePane(QWidget):
 
     def leaveEvent(self, ev):
         self.setCursor(Qt.ArrowCursor)
+        if self.toolTip():
+            self.setToolTip("")
+            QToolTip.hideText()
 
 
 # ============================================================ 主窗口
