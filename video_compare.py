@@ -4,7 +4,8 @@
 - 左侧视频列表(可勾选/拖动排序/移除), 分屏数量随勾选实时切换 (1~9)
 - 主时钟按时间戳驱动, 并跟随最慢一路解码进度 -> 帧级同步(不同码率/编码器输出也能对齐)
 - 解码线程多线程软解 (h264 4K50 单线程 18fps -> 8 线程 95fps)
-- 滚轮缩放 / 左键拖拽平移 / 双击切换 适配窗口 <-> 100%; 顶部进度条单击/拖动全路 seek
+- 滚轮缩放 / 左键拖拽平移 / 双击切换 适配窗口 <-> 100%; 顶部进度条单击/拖动全路 seek,
+  悬浮显示时间点, 右键设入/出点循环播放某一段 (竖线可拖动/悬浮 ✕ 删除)
 - 单击分屏无动作; 鼠标所在内容点在其他分屏画橙色准星; 空格=播放/暂停, <- / -> 帧步进
 - F11 全屏对比模式: 只留分屏, Esc 退出
 - 解码: PyAV(进程内 libav), 每路视频独立解码线程
@@ -23,7 +24,8 @@ import numpy as np
 import av
 
 from PySide6.QtCore import (Qt, QTimer, QElapsedTimer, Signal, QObject, QRectF,
-                            QPointF, QSettings, QSize, QEvent, QPoint, QMimeData)
+                            QPointF, QSettings, QSize, QEvent, QPoint, QRect,
+                            QMimeData)
 from PySide6.QtGui import QImage, QPainter, QColor, QFont, QFontMetrics, QKeySequence, QShortcut, QPalette, QPixmap, QIcon, QCursor, QDrag
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QGridLayout, QVBoxLayout, QHBoxLayout,
@@ -149,7 +151,8 @@ _HELP_HTML = _HELP_STYLE + '''
 <li><b>切换分屏</b>：勾选左侧列表实时切换分屏，最多 9 路（3×3）；添加后自动勾选前两个直接进入对比。</li>
 <li><b>同步播放</b>：所有分屏帧级时间戳对齐，解码慢时自动等最慢一路，同步优先于实时。</li>
 <li><b>帧进 / 帧退</b>：← / → 快捷键或工具栏 ⟲⟳ 按钮；所有分屏等全部解码到齐后一次性同帧切换（单击分屏画面不再步进，避免误触）。</li>
-<li><b>进度条</b>：拖动 / 点击后所有分屏跳到同一时间点。</li>
+<li><b>进度条</b>：拖动 / 点击后所有分屏跳到同一时间点；鼠标悬浮显示该位置的时间点，并提示当前可用的入/出点操作。</li>
+<li><b>片段循环对比</b>：进度条上<b>右键</b>设<b>入点</b>（橙线），再移位置<b>右键</b>设<b>出点</b>（蓝线），播放自动在两点间循环，便于反复对比某一段；已设满时再次右键=清除并重设。左键按住竖线可拖动微调位置；鼠标悬浮到竖线上，顶部出现 ✕ 操作条，点击可单独删除入点 / 出点或全部删除。全屏进度条同样支持。</li>
 <li><b>全屏控制条</b>：全屏模式下鼠标移到屏幕底部浮现播放 / 暂停与进度条，支持拖动 seek，移开后自动隐藏。</li>
 <li><b>AB 对比 (单屏)</b>：⇔ 按钮（恰好勾选 2 个视频时才会显示），两个视频合为一屏，拖中间分割线左右比较不同区域，滚轮 / 拖拽 / 双击同分屏。</li>
 <li><b>自动旋转</b>：带旋转元数据的视频（手机竖拍 / Rokid 眼镜等）自动转正显示，画面方向正常。</li>
@@ -1445,30 +1448,216 @@ class WipePane(QWidget):
 
 # ============================================================ 进度条
 class SeekSlider(QSlider):
-    """支持单击跳转的进度条。
+    """支持单击跳转 + 悬浮时间提示 + 入/出点循环标记的进度条。
 
-    默认 QSlider 点击滑块外区域只会翻页步进, 无法直接跳到点击位置。
-    这里拦截鼠标按下: 点在 groove(滑轨)上时直接把滑块设到该位置并
-    走与拖拽完全相同的 pressed/released 信号链 (pause -> 预览 seek ->
-    松开最终 seek); 点在滑块上则保持原生拖拽行为不变。
+    - 单击跳转: 默认 QSlider 点击滑块外区域只会翻页步进, 这里拦截鼠标
+      按下, 点在 groove(滑轨)上时直接把滑块设到该位置并走与拖拽完全
+      相同的 pressed/released 信号链 (pause -> 预览 seek -> 松开最终
+      seek); 点在滑块上则保持原生拖拽行为不变。
+    - 悬浮提示: 鼠标移动时上方浮窗显示该位置对应的时间点, 以及入/出点
+      设置提示。
+    - 入/出点循环: 右键依次设置入点/出点(已设满时再次右键=清除重设),
+      播放在两点间循环; 左键按住竖线可拖动移动; 悬浮竖线时上方显示
+      ✕ 操作条, 点击可删除该点或全部。
     """
+
+    LOOP_MIN = 0.1     # 入/出点最小间隔(秒)
+    HIT_R = 6          # 竖线命中半径(px)
+    CHIP_H = 14        # 顶部 ✕ 操作条高度(y<CHIP_H 为删除热区, 下方为拖动区)
+    COLOR_IN = QColor('#ff9f43')    # 入点: 橙
+    COLOR_OUT = QColor('#38bdf8')   # 出点: 蓝
 
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
         self._click_jump = False
+        self.win = None                 # CompareWindow 回引用(循环点真值)
+        self.setMouseTracking(True)     # 悬浮时间提示需要 move 无按键也触发
+        self.setMinimumHeight(24)       # 顶部留给 ✕ 操作条, 下方留给拖动
+        self._hover_marker = None       # 'in'/'out'/None: 悬浮中的标记线
+        self._mk_drag = None            # 正在左键拖动的标记
+        self._tip_key = None            # 上次提示 (x, y, 文本), 防重复闪烁
+
+    # ---------------- 几何 ----------------
+    def _groove_rect(self):
+        opt = QStyleOptionSlider()
+        self.initStyleOption(opt)
+        return self.style().subControlRect(
+            QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, self)
 
     def _pos_to_value(self, x):
         """groove 内横坐标 -> 滑块值 (越界钳到两端)。"""
-        opt = QStyleOptionSlider()
-        self.initStyleOption(opt)
-        groove = self.style().subControlRect(
-            QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, self)
-        if groove.width() <= 0 or opt.maximum <= opt.minimum:
+        groove = self._groove_rect()
+        if groove.width() <= 0 or self.maximum() <= self.minimum():
             return None
         frac = clamp((x - groove.x()) / groove.width(), 0.0, 1.0)
-        return round(opt.minimum + frac * (opt.maximum - opt.minimum))
+        return round(self.minimum() + frac * (self.maximum() - self.minimum()))
 
+    def _x_to_sec(self, x):
+        """groove 内横坐标 -> 秒 (未就绪返回 None)。"""
+        groove = self._groove_rect()
+        if groove.width() <= 0 or self.maximum() <= self.minimum():
+            return None
+        frac = clamp((x - groove.x()) / groove.width(), 0.0, 1.0)
+        return (self.minimum() + frac * (self.maximum() - self.minimum())) / 1000.0
+
+    def _marker_x(self, which):
+        """入/出点时刻 -> 本滑条上的横坐标 (未设置/未就绪返回 None)。"""
+        win = self.win
+        if win is None:
+            return None
+        t = getattr(win, '_loop_' + which, None)
+        if t is None:
+            return None
+        groove = self._groove_rect()
+        if groove.width() <= 0 or self.maximum() <= self.minimum():
+            return None
+        frac = clamp(t * 1000.0 / (self.maximum() - self.minimum()), 0.0, 1.0)
+        return groove.x() + frac * groove.width()
+
+    def _marker_hit(self, x):
+        """横坐标命中的标记 ('in'/'out'/None), 两线都命中取更近者。"""
+        best, bd = None, self.HIT_R
+        for which in ('in', 'out'):
+            mx = self._marker_x(which)
+            if mx is not None:
+                d = abs(x - mx)
+                if d <= bd:
+                    best, bd = which, d
+        return best
+
+    # ---------------- 悬浮提示 ----------------
+    @staticmethod
+    def _fmt_t(t):
+        m = int(t // 60)
+        return "%02d:%06.3f" % (m, t - m * 60)
+
+    def _hover_text(self, x, hit):
+        win = self.win
+        t = self._x_to_sec(x)
+        if t is None:
+            return None
+        if win is None:
+            return self._fmt_t(t)
+        if hit:
+            cur = getattr(win, '_loop_' + hit, None)
+            txt = '%s %s\n点击顶部 ✕: 删除  ·  按住竖线(下半段)拖动: 移动' % (
+                '入点' if hit == 'in' else '出点', self._fmt_t(cur or 0.0))
+        else:
+            txt = self._fmt_t(t)
+            if win._loop_in is None:
+                txt += '\n右键: 设置入点'
+            elif win._loop_out is None:
+                txt += '\n右键: 设置出点 (须在入点之后)'
+            else:
+                txt += '\n右键: 清除入/出点并重新设置'
+        return txt
+
+    def _show_tip(self, x, hit):
+        txt = self._hover_text(x, hit)
+        if txt is None:
+            return
+        pos = QCursor.pos()
+        # 内容和位置都没变时不再调用, 避免部分平台下提示框闪烁
+        key = (pos.x(), pos.y(), txt)
+        if self._tip_key == key:
+            return
+        self._tip_key = key
+        QToolTip.showText(pos, txt, self)
+
+    # ---------------- 标记操作条 (悬浮竖线时顶部 ✕) ----------------
+    def _chip_font(self):
+        f = self.font()
+        f.setPointSize(8)
+        return f
+
+    def _chip_actions(self, which):
+        """悬浮标记线时顶部的操作条 [(文本, 动作, 矩形)]。"""
+        win = self.win
+        mx = self._marker_x(which)
+        if mx is None:
+            return []
+        fm = QFontMetrics(self._chip_font())
+        acts = []
+        x = int(mx)
+        for label, act in (('✕ 入点' if which == 'in' else '✕ 出点', 'one'),):
+            w = fm.horizontalAdvance(label) + 14
+            rx = clamp(x - w // 2, 0, max(self.width() - w, 0))
+            acts.append((label, act, QRect(rx, 0, w, self.CHIP_H)))
+        if win is not None and win._loop_in is not None and win._loop_out is not None:
+            label = '✕ 全部'
+            w = fm.horizontalAdvance(label) + 14
+            # 排在第一个操作条左侧, 避免重叠
+            rx = clamp(acts[-1][2].x() - w - 4, 0, max(self.width() - w, 0))
+            ry = acts[-1][2].y()
+            acts.append((label, 'all', QRect(rx, ry, w, self.CHIP_H)))
+        return acts
+
+    # ---------------- 绘制 ----------------
+    def paintEvent(self, ev):
+        super().paintEvent(ev)
+        win = self.win
+        if win is None or self.maximum() <= self.minimum():
+            return
+        g = self._groove_rect()
+        if g.width() <= 0:
+            return
+        p = QPainter(self)
+        hover_chips = None
+        for which, color in (('in', self.COLOR_IN), ('out', self.COLOR_OUT)):
+            mx = self._marker_x(which)
+            if mx is None:
+                continue
+            # 竖线贯穿滑条(比 groove 稍高一点, 便于发现); 悬浮时加粗高亮
+            w = 5 if which == self._hover_marker else 3
+            p.fillRect(QRect(int(mx) - w // 2, 0, w, self.height()), color)
+            if which == self._hover_marker:
+                hover_chips = self._chip_actions(which)
+        # ✕ 操作条最后画, 避免被加粗竖线盖住
+        if hover_chips:
+            p.setFont(self._chip_font())
+            for label, act, r in hover_chips:
+                p.fillRect(r, QColor(30, 34, 40, 235))
+                p.setPen(QColor('#e8ecf2'))
+                p.drawText(r, Qt.AlignCenter, label)
+
+    # ---------------- 鼠标交互 ----------------
     def mousePressEvent(self, ev):
+        x = ev.position().x()
+        # 右键: 设置/重设入出点 (循环设置的入口)
+        if ev.button() == Qt.RightButton and self.win is not None:
+            t = self._x_to_sec(x)
+            if t is not None:
+                self.win._loop_right_click(t)
+                ev.accept()
+                return
+        if ev.button() == Qt.LeftButton and self.win is not None:
+            y = ev.position().y()
+            # 顶部 ✕ 操作条区 (y<CHIP_H): 点击删除单点/全部。
+            # 独立于竖线命中判定(操作条可能比命中半径宽); 两标记的操作条
+            # 重叠时取标记横坐标离点击点最近者。
+            if y < self.CHIP_H:
+                cands = []
+                for which in ('in', 'out'):
+                    mx = self._marker_x(which)
+                    if mx is None:
+                        continue
+                    for _label, act, r in self._chip_actions(which):
+                        if r.contains(ev.position().toPoint()):
+                            cands.append((abs(mx - x), which, act))
+                if cands:
+                    cands.sort()
+                    _, which, act = cands[0]
+                    self.win._loop_delete(which if act == 'one' else None)
+                    self._hover_marker = None
+                    ev.accept()
+                    return
+            # 竖线下半段: 开始拖动该标记 (不暂停播放, 不触发 seek)
+            hit = self._marker_hit(x)
+            if hit is not None and y >= self.CHIP_H:
+                self._mk_drag = hit
+                ev.accept()
+                return
+        self._mk_drag = None
         if ev.button() == Qt.LeftButton:
             opt = QStyleOptionSlider()
             self.initStyleOption(opt)
@@ -1476,7 +1665,7 @@ class SeekSlider(QSlider):
                 QStyle.CC_Slider, opt, QStyle.SC_SliderHandle,
                 self).contains(ev.position().toPoint())
             if not on_handle:
-                v = self._pos_to_value(ev.position().x())
+                v = self._pos_to_value(x)
                 if v is not None:
                     self._click_jump = True
                     self.sliderPressed.emit()   # 复用拖拽入口: 暂停+置拖拽态
@@ -1486,13 +1675,46 @@ class SeekSlider(QSlider):
         self._click_jump = False
         super().mousePressEvent(ev)
 
+    def mouseMoveEvent(self, ev):
+        x = ev.position().x()
+        if self._mk_drag and self.win is not None:
+            t = self._x_to_sec(x)
+            if t is not None:
+                self.win._loop_marker_moved(self._mk_drag, t)
+            ev.accept()
+            return
+        hit = self._marker_hit(x)
+        if hit != self._hover_marker:
+            self._hover_marker = hit
+            self.update()
+        # 顶部 ✕ 条区用手指光标, 竖线拖动区用左右调整光标
+        if hit and ev.position().y() < self.CHIP_H:
+            self.setCursor(Qt.PointingHandCursor)
+        else:
+            self.setCursor(Qt.SizeHorCursor if hit else Qt.ArrowCursor)
+        self._show_tip(x, hit)
+        if not hit:
+            super().mouseMoveEvent(ev)
+
     def mouseReleaseEvent(self, ev):
+        if self._mk_drag:
+            self._mk_drag = None
+            ev.accept()
+            return
         if self._click_jump and ev.button() == Qt.LeftButton:
             self._click_jump = False
             self.sliderReleased.emit()          # 复用拖拽出口: 最终 seek
             ev.accept()
             return
         super().mouseReleaseEvent(ev)
+
+    def leaveEvent(self, ev):
+        self._hover_marker = None
+        self._tip_key = None
+        self.setCursor(Qt.ArrowCursor)
+        QToolTip.hideText()
+        self.update()
+        super().leaveEvent(ev)
 
 
 # ============================================================ 主窗口
@@ -1593,6 +1815,7 @@ class CompareWindow(QMainWindow):
         b_next.clicked.connect(lambda: self.step(+1))
         tool.addWidget(b_next)
         self.slider = SeekSlider(Qt.Horizontal)
+        self.slider.win = self
         self.slider.setRange(0, 0)
         self.slider.setToolTip('单击/拖动: 所有视频跳到对应时间点')
         self.slider.sliderPressed.connect(self._on_slider_press)
@@ -1691,6 +1914,10 @@ class CompareWindow(QMainWindow):
         self._slider_dragging = False
         self._drag_slider = None             # 正在拖动的进度条(主条/全屏条)
 
+        # 入/出点循环播放 (进度条右键设置, 两点间循环对比某一段)
+        self._loop_in = None                 # 入点(秒) / None
+        self._loop_out = None                # 出点(秒) / None
+
         # 全屏悬浮控制条: 鼠标移到屏幕底部浮现, 支持播放/暂停与 seek
         self._fs_bar = QFrame(self)
         self._fs_bar.setObjectName('fsBar')
@@ -1703,6 +1930,7 @@ class CompareWindow(QMainWindow):
         self.btn_play_fs.clicked.connect(self.toggle_play)
         fl.addWidget(self.btn_play_fs)
         self.slider_fs = SeekSlider(Qt.Horizontal)
+        self.slider_fs.win = self
         self.slider_fs.setRange(0, 0)
         self.slider_fs.setToolTip('拖动: 所有视频跳到对应时间点')
         self.slider_fs.sliderPressed.connect(self._on_slider_press)
@@ -1866,6 +2094,8 @@ class CompareWindow(QMainWindow):
         self.metas = []
         self.duration = 0.0
         self._clock_t = 0.0
+        self._loop_in = None
+        self._loop_out = None
         self.slider.setRange(0, 0)
         self._update_time_label()
         self.rebuild_panes()
@@ -2277,6 +2507,11 @@ class CompareWindow(QMainWindow):
             return
         if self.duration > 0 and self._clock_t >= self.duration - 1e-3:
             self._clock_t = 0.0
+        # 入/出点循环: 起点不在 [入, 出) 区间时从入点开始
+        # (出点=片尾时同样覆盖"播完从头"的逻辑)
+        if self._loop_active() and not (
+                self._loop_in <= self._clock_t < self._loop_out):
+            self._clock_t = self._loop_in
         self.playing = True
         self.btn_play.setText('⏸ 暂停')
         self.btn_play_fs.setText('⏸')
@@ -2417,6 +2652,13 @@ class CompareWindow(QMainWindow):
             t = min(t, self.duration)
         t = max(t, self._clock_t)   # 时钟单调不回退
         self._clock_t = t
+        # 入/出点循环: 播放越过出点 -> 回到入点继续 (重新走 play 链路,
+        # 保证所有路从入点同步起播)
+        if (self._loop_active() and t >= self._loop_out - 1e-6):
+            self.pause()
+            self._clock_t = self._loop_in
+            self.play()
+            return
         changed = False
         for p, m in self._active_panes():
             if p.display_at(t):
@@ -2480,6 +2722,49 @@ class CompareWindow(QMainWindow):
         s = self._drag_slider if isinstance(self._drag_slider, QSlider) else self.slider
         self._drag_slider = None
         self.seek_all(s.value() / 1000.0)
+
+    # ---------------- 入/出点循环 ----------------
+    def _sync_loop_sliders(self):
+        """循环点变化后刷新两条进度条的标记绘制。"""
+        for s in (self.slider, self.slider_fs):
+            s.update()
+
+    def _loop_right_click(self, t):
+        """进度条右键: 依次设入点 -> 出点; 已设满时清除并重设入点。"""
+        if self._loop_in is None:
+            self._loop_in = t
+        elif self._loop_out is None:
+            if t > self._loop_in + SeekSlider.LOOP_MIN:
+                self._loop_out = t
+            else:
+                self._loop_in = t     # 点在入点之前/重叠: 视为移动入点
+        else:
+            self._loop_in, self._loop_out = t, None
+        self._sync_loop_sliders()
+
+    def _loop_marker_moved(self, which, t):
+        """左键拖动竖线: 移动入/出点 (保持 min 间隔, 钳在时长内)。"""
+        t = clamp(t, 0.0, self.duration)
+        if which == 'in':
+            if self._loop_out is not None:
+                t = min(t, self._loop_out - SeekSlider.LOOP_MIN)
+            self._loop_in = max(t, 0.0)
+        else:
+            if self._loop_in is not None:
+                t = max(t, self._loop_in + SeekSlider.LOOP_MIN)
+            self._loop_out = min(t, self.duration)
+        self._sync_loop_sliders()
+
+    def _loop_delete(self, which):
+        """删除入/出点; which=None 全部删除。"""
+        if which == 'in' or which is None:
+            self._loop_in = None
+        if which == 'out' or which is None:
+            self._loop_out = None
+        self._sync_loop_sliders()
+
+    def _loop_active(self):
+        return self._loop_in is not None and self._loop_out is not None
 
     # ---------------- 全屏 ----------------
     def _escape_pressed(self):
