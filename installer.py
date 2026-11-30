@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""图片对比工具 - 图形安装程序 (专业化界面)
+"""视频对比工具 - 图形安装程序
 
 打包时把 onedir 应用目录作为 payload 嵌入:
-  PyInstaller --add-data "dist/图片对比工具;payload"
+  PyInstaller 视频对比工具安装程序.spec (datas: dist/视频对比工具 -> payload)
 安装时把 payload 复制到用户选择的目录, 并创建桌面/开始菜单快捷方式。
 """
 import os
@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (QApplication, QFileDialog, QFrame, QHBoxLayout,
                                QPushButton, QVBoxLayout, QWidget)
 
 APP_NAME = '视频对比工具'
-INSTALLER_TITLE = '视频文件夹对比工具'
+INSTALLER_TITLE = '视频对比工具'
 DEFAULT_DIR = os.path.join(
     os.environ.get('LOCALAPPDATA', os.path.expanduser('~')),
     'Programs', APP_NAME)

@@ -22,7 +22,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='视频文件夹对比工具',
+    name='视频对比工具',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
