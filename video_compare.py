@@ -32,12 +32,36 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "视频对比工具"
+APP_VERSION = "1.0.0.1"     # 重大更新后由用户指定升级
 MAX_PANES = 9
 LOW_MEM_THRESHOLD_MB = 500   # 系统可用内存低于此值时新分屏暂不自动加载(等用户强行加载)
 FRAME_CACHE = 3          # 每路帧缓存上限(播放时解码线程领先上限)
 WHEEL_STEP = 1.25        # 滚轮缩放系数
 DRAG_THRESH = 5          # 判定拖动的像素阈值
 DECODE_THREADS = 8       # 每路解码线程数 (h264 帧级多线程)
+HW_BACKENDS = ('cuda', 'd3d11va', 'dxva2')   # 硬解后端尝试顺序
+
+# 模块级硬解后端探测缓存: 首次使用时逐个构造 hwdevice, 成功的后端记下,
+# 后续所有解码线程直接复用探测结果, 避免每路视频重复构造三个 hwdevice
+_HW_CACHE_LOCK = threading.Lock()
+_HW_OK_BACKEND = None
+_HW_PROBED = False
+
+
+def _pick_hw_backend():
+    """返回本机可用的硬解后端名 (HWAccel 构造成功即认为可用), 无则 None。"""
+    global _HW_OK_BACKEND, _HW_PROBED
+    with _HW_CACHE_LOCK:
+        if not _HW_PROBED:
+            for be in HW_BACKENDS:
+                try:
+                    av.codec.hwaccel.HWAccel(be)
+                    _HW_OK_BACKEND = be
+                    break
+                except Exception:
+                    continue
+            _HW_PROBED = True
+        return _HW_OK_BACKEND
 
 
 def resource_path(name):
@@ -107,7 +131,7 @@ _HELP_STYLE = (
 )
 
 _HELP_HTML = _HELP_STYLE + '''
-<h1>视频对比工具 - 使用帮助</h1>
+<h1>视频对比工具 - 使用帮助 <span style="color:#8a94a2;font-size:12px;">v{APP_VERSION}</span></h1>
 
 <h2>功能说明</h2>
 <ul>
@@ -142,7 +166,7 @@ _HELP_HTML = _HELP_STYLE + '''
 <tr><td class="k">Esc</td><td>退出全屏</td></tr>
 <tr><td class="k">F1</td><td>打开本帮助</td></tr>
 </table>
-'''
+'''.replace('{APP_VERSION}', APP_VERSION)
 
 
 def show_help_dialog(parent=None):
@@ -242,11 +266,13 @@ class VideoSource(QObject):
     """一路视频的解码线程封装。UI 通过命令队列交互, 帧写共享缓存。"""
     frameReady = Signal(int, float, object)   # pane_idx, pts, seek 代数(gen)
     statusChanged = Signal(int, str)     # pane_idx, 'error:..' / 'eof'
+    hwStarted = Signal(int, str)         # pane_idx, 硬解后端名 (如 'cuda')
 
-    def __init__(self, idx, meta, frames, frames_lock):
+    def __init__(self, idx, meta, frames, frames_lock, hw=False):
         super().__init__()
         self.idx = idx
         self.meta = meta
+        self._hw = bool(hw)              # 是否尝试硬解 (失败自动回退软解)
         # 流起始时间(秒): 内部所有 pts 均为归一化值 (原始 PTS - start_time),
         # seek 定位时再加回去换算成容器原始时间
         self._t0 = float(meta.get("start_time", 0.0) or 0.0) if meta else 0.0
@@ -286,12 +312,28 @@ class VideoSource(QObject):
     # ---------- 解码线程 ----------
     def _run(self):
         try:
-            ctn = av.open(self.meta["path"])
+            ctn = None
+            hw_used = None
+            if self._hw:
+                be = _pick_hw_backend()
+                if be:
+                    try:
+                        ctn = av.open(self.meta["path"],
+                                      hwaccel=av.codec.hwaccel.HWAccel(be))
+                        hw_used = be
+                    except Exception:
+                        ctn = None    # 该流硬解打开失败, 回退软解
+            if ctn is None:
+                ctn = av.open(self.meta["path"])
             st = ctn.streams.video[0]
             cc = st.codec_context
-            cc.thread_count = DECODE_THREADS
-            if DECODE_THREADS > 1:
-                cc.thread_type = av.codec.context.ThreadType.FRAME
+            if hw_used is None:
+                # 软解: 多线程加速; 硬解时 FFmpeg 自行管理, 不设置
+                cc.thread_count = DECODE_THREADS
+                if DECODE_THREADS > 1:
+                    cc.thread_type = av.codec.context.ThreadType.FRAME
+            else:
+                self.hwStarted.emit(self.idx, hw_used)
         except Exception as e:
             self.statusChanged.emit(self.idx, "error:%s" % e)
             return
@@ -1308,6 +1350,19 @@ class CompareWindow(QMainWindow):
         self.btn_fs.setToolTip('全屏对比模式: 只保留分屏 (F11 进入, F11 或 Esc 退出)')
         self.btn_fs.clicked.connect(self.toggle_fullscreen_mode)
         tool.addWidget(self.btn_fs)
+        # 硬解开关: 切换后重建解码源 (rebuild_panes 会按当前时钟恢复画面)。
+        # 默认关闭: GPU 通常只有 1 个 NVDEC/解码引擎, 多路并发硬解会排队,
+        # 多分屏 seek 同步性下降; 单路或少路 + CPU 吃紧时开启更划算
+        self.chk_hw = QCheckBox('硬解')
+        self.chk_hw.setChecked(False)
+        self.chk_hw.setToolTip(
+            'GPU 硬件解码 (cuda/d3d11va/dxva2 自动选择)\n'
+            '大幅降低 CPU 占用, 不可用或编码不支持时自动回退软解\n'
+            '注意: GPU 解码引擎通常只有 1 个, 多路同时硬解会排队,\n'
+            '分屏越多 CPU 反而影响不大时不建议开启\n'
+            '切换后按当前时间点重建所有分屏')
+        self.chk_hw.toggled.connect(self._on_hw_toggled)
+        tool.addWidget(self.chk_hw)
         b_help = QPushButton()
         b_help.setIcon(self.style().standardIcon(QStyle.SP_MessageBoxQuestion))
         b_help.setFixedSize(30, 26)
@@ -1618,9 +1673,11 @@ class CompareWindow(QMainWindow):
                         meta, "系统可用内存 %d MB (< %d MB)"
                         % (free, LOW_MEM_THRESHOLD_MB))
                     continue
-                src = VideoSource(i, meta, pane._frames, pane._frames_lock)
+                src = VideoSource(i, meta, pane._frames, pane._frames_lock,
+                                  hw=self.chk_hw.isChecked())
                 src.frameReady.connect(self._on_frame_ready)
                 src.statusChanged.connect(self._on_source_status)
+                src.hwStarted.connect(self._on_hw_started)
                 pane.set_source(src, meta)
                 r, c = divmod(i, cols)
                 if split:
@@ -1642,6 +1699,15 @@ class CompareWindow(QMainWindow):
         self._update_time_label()
         self.vs.set_fit()
 
+    def _on_hw_toggled(self, _on):
+        """切换硬解: 重建解码源, rebuild_panes 末尾按当前时钟 seek_all 恢复画面。"""
+        self.rebuild_panes()
+
+    def _on_hw_started(self, idx, backend):
+        """某一路硬解生效: 状态栏提示 (首次后端名会变, 简单每次都提示)。"""
+        self.statusBar().showMessage(
+            '第 %d 路使用 GPU 硬解 (%s)' % (idx + 1, backend), 3000)
+
     def _force_load_pane(self, idx, meta):
         """用户点「强行加载」: 忽略内存保护, 立即创建解码源并 seek 到当前时间。"""
         if not (0 <= idx < len(self.panes)):
@@ -1649,9 +1715,11 @@ class CompareWindow(QMainWindow):
         pane = self.panes[idx]
         if pane.source is not None or meta is None:
             return
-        src = VideoSource(idx, meta, pane._frames, pane._frames_lock)
+        src = VideoSource(idx, meta, pane._frames, pane._frames_lock,
+                          hw=self.chk_hw.isChecked())
         src.frameReady.connect(self._on_frame_ready)
         src.statusChanged.connect(self._on_source_status)
+        src.hwStarted.connect(self._on_hw_started)
         pane.set_source(src, meta)
         if idx < len(self.metas):
             self.metas[idx] = meta
