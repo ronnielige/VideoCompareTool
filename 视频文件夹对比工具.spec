@@ -5,7 +5,7 @@ a = Analysis(
     ['installer.py'],
     pathex=[],
     binaries=[],
-    datas=[('dist/视频对比工具', 'payload')],
+    datas=[],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

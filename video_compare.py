@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-视频对比工具 v2 —— 最多 6 个视频分屏同步对比
-- 左侧视频列表(可勾选/拖动排序/移除), 分屏数量随勾选实时切换 (1~6)
+视频对比工具 v2 —— 最多 9 个视频分屏同步对比
+- 左侧视频列表(可勾选/拖动排序/移除), 分屏数量随勾选实时切换 (1~9)
 - 主时钟按时间戳驱动, 并跟随最慢一路解码进度 -> 帧级同步(不同码率/编码器输出也能对齐)
 - 解码线程多线程软解 (h264 4K50 单线程 18fps -> 8 线程 95fps)
 - 滚轮缩放 / 左键拖拽平移 / 双击切换 适配窗口 <-> 100%; 顶部进度条拖动全路 seek
@@ -32,7 +32,8 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "视频对比工具"
-MAX_PANES = 6
+MAX_PANES = 9
+LOW_MEM_THRESHOLD_MB = 500   # 系统可用内存低于此值时新分屏暂不自动加载(等用户强行加载)
 FRAME_CACHE = 3          # 每路帧缓存上限(播放时解码线程领先上限)
 WHEEL_STEP = 1.25        # 滚轮缩放系数
 DRAG_THRESH = 5          # 判定拖动的像素阈值
@@ -61,6 +62,37 @@ def natural_key(s):
     return [int(t) if t.isdigit() else t.lower() for t in re.split(r'(\d+)', s)]
 
 
+def system_free_mem_mb():
+    """系统可用物理内存(MB)。获取失败返回 None(此时不做内存保护, 照常加载)。"""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong),
+                            ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong),
+                            ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong),
+                            ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong),
+                            ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+            st = _MEMORYSTATUSEX()
+            st.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return int(st.ullAvailPhys // (1024 * 1024))
+        else:
+            with open("/proc/meminfo", "r") as f:
+                for line in f:
+                    if line.startswith("MemAvailable"):
+                        return int(line.split()[1]) // 1024
+    except Exception:
+        pass
+    return None
+
+
 # ------------------------------------------------------------ 帮助窗口
 _HELP_STYLE = (
     '<style>'
@@ -80,7 +112,7 @@ _HELP_HTML = _HELP_STYLE + '''
 <h2>功能说明</h2>
 <ul>
 <li><b>添加视频</b>：点「打开视频」按钮，或直接把视频文件 / 文件夹拖进窗口（记住上次打开的目录）。</li>
-<li><b>切换分屏</b>：勾选左侧列表实时切换分屏，最多 6 路；添加后自动勾选前两个直接进入对比。</li>
+<li><b>切换分屏</b>：勾选左侧列表实时切换分屏，最多 9 路（3×3）；添加后自动勾选前两个直接进入对比。</li>
 <li><b>同步播放</b>：所有分屏帧级时间戳对齐，解码慢时自动等最慢一路，同步优先于实时。</li>
 <li><b>帧进 / 帧退</b>：← / → 快捷键，或在画面上<b>左键单击 = 帧退、右键单击 = 帧进</b>；所有分屏等全部解码到齐后一次性同帧切换。</li>
 <li><b>进度条</b>：拖动 / 点击后所有分屏跳到同一时间点。</li>
@@ -91,6 +123,7 @@ _HELP_HTML = _HELP_STYLE + '''
 <li><b>缩放徽章</b>：每个分屏右下角显示相对该路视频原生像素的缩放比例。</li>
 <li><b>实时帧率</b>：播放中每个分屏右上角显示实测显示帧率（绿色 fps 徽章，暂停/帧进时隐藏）。</li>
 <li><b>多分辨率归一</b>：分辨率不同的视频自动以最高分辨率为基准归一，画面内容区域一致。</li>
+<li><b>内存保护</b>：系统可用内存低于 500MB 时，新勾选的分屏暂不自动解码，分屏内显示提示和「强行加载」按钮，由用户决定是否加载（加载后可能卡顿）。</li>
 <li><b>全屏对比</b>：F11 只保留分屏，F11 或 Esc 退出。</li>
 </ul>
 
@@ -520,6 +553,55 @@ class VideoPane(QWidget):
         self.setAttribute(Qt.WA_OpaquePaintEvent)
         # 鼠标追踪: 悬浮到左上角视频名称上时浮窗显示绝对路径
         self.setMouseTracking(True)
+        # 内存保护: 可用内存不足时分屏内提示 + 强行加载按钮(延迟加载状态)
+        self._deferred_meta = None       # 等待用户决定的视频元数据
+        self._lowmem_msg = ""
+        self._force_cb = None            # 窗口回调: force_cb(idx, meta)
+        self._load_btn = QPushButton('⚠ 强行加载', self)
+        self._load_btn.setToolTip('系统可用内存不足, 强行加载可能导致卡顿或不稳定')
+        self._load_btn.setCursor(Qt.PointingHandCursor)
+        self._load_btn.setStyleSheet(
+            'QPushButton { background: #fff3cd; color: #7a5b00;'
+            ' border: 1px solid #d9b94a; border-radius: 6px;'
+            ' padding: 6px 18px; font-size: 13px; font-weight: 600; }'
+            'QPushButton:hover { background: #ffe9a8; }')
+        self._load_btn.setVisible(False)
+        self._load_btn.clicked.connect(self._force_load)
+
+    # ---------- 内存保护: 延迟加载 ----------
+    def set_deferred(self, meta, msg):
+        """内存不足: 不创建解码源, 分屏内提示原因, 等用户点「强行加载」。"""
+        self.clear_source()
+        self.meta = meta
+        self._deferred_meta = meta
+        self._lowmem_msg = msg
+        self._status = "lowmem"
+        self._place_load_btn()
+        self._load_btn.setVisible(True)
+        self._load_btn.raise_()
+        self.update()
+
+    def _force_load(self):
+        """用户点击强行加载: 清除延迟状态, 交由窗口回调创建解码源。"""
+        if self._deferred_meta is None:
+            return
+        meta = self._deferred_meta
+        self._deferred_meta = None
+        self._lowmem_msg = ""
+        self._load_btn.setVisible(False)
+        if self._force_cb:
+            self._force_cb(self.idx, meta)
+
+    def _place_load_btn(self):
+        b = self._load_btn
+        b.adjustSize()
+        b.move(max(0, (self.width() - b.width()) // 2), self.height() // 2 + 44)
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        # 延迟状态下按钮先于分屏获得尺寸, 显示后随 resize 重新居中
+        if self._load_btn.isVisible() or self._deferred_meta is not None:
+            self._place_load_btn()
 
     # ---------- 资源管理 ----------
     def set_source(self, source, meta):
@@ -541,6 +623,9 @@ class VideoPane(QWidget):
         self._disp = None
         self._pm = None
         self._pm_pts = None
+        self._deferred_meta = None
+        self._lowmem_msg = ""
+        self._load_btn.setVisible(False)
         self.update()
 
     # ---------- 帧显示(主时钟每 tick 调用) ----------
@@ -767,12 +852,19 @@ class VideoPane(QWidget):
     def paintEvent(self, ev):
         p = QPainter(self)
         p.fillRect(self.rect(), QColor(16, 16, 16))
-        if self._disp is None or self._status in ("empty", "error"):
+        if self._disp is None or self._status in ("empty", "error", "lowmem"):
             p.setPen(QColor(140, 146, 156))
             f = QFont(); f.setPointSize(10)
             p.setFont(f)
             if self._status == "error":
                 p.drawText(self.rect(), Qt.AlignCenter, "加载失败\n%s" % self._err[:80])
+            elif self._status == "lowmem":
+                # 内存保护提示(强行加载按钮为子控件, 绘制在文字下方)
+                name = self.meta["name"] if self.meta else ""
+                p.setPen(QColor(230, 180, 60))
+                p.drawText(self.rect().adjusted(0, 0, 0, -90), Qt.AlignCenter,
+                           "⚠ 内存不足, 暂未加载\n%s\n%s\n点击下方按钮强行加载"
+                           % (name, self._lowmem_msg))
             elif self._status == "empty":
                 p.drawText(self.rect(), Qt.AlignCenter, "未加载\n勾选左侧视频进行对比")
             return
@@ -1104,7 +1196,7 @@ class CompareWindow(QMainWindow):
         lv = QVBoxLayout(left)
         lv.setContentsMargins(8, 8, 8, 8)
         lv.setSpacing(6)
-        lab = QLabel('视频 (勾选 = 显示分屏, 拖动可排序, 最多 6 个):')
+        lab = QLabel('视频 (勾选 = 显示分屏, 拖动可排序, 最多 9 个):')
         lab.setObjectName('sectionLabel')
         lv.addWidget(lab)
         self.video_list = VideoList(self)
@@ -1434,9 +1526,15 @@ class CompareWindow(QMainWindow):
 
         ws = self.checked_widgets()[:MAX_PANES]
         n = len(ws)
+        # 内存保护: 开局整体判定一次(分割模式两路共用单屏, 无法各自放按钮,
+        # 内存不足时退回普通分屏, 让每个分屏都能独立提示/强行加载)
+        free0 = system_free_mem_mb()
+        low_mem = free0 is not None and free0 < LOW_MEM_THRESHOLD_MB
         # 分割对比仅支持恰好 2 个视频; 条件不满足自动退回分屏模式
-        if self._split_mode and n != 2:
+        if self._split_mode and (n != 2 or low_mem):
             self._split_mode = False
+            if low_mem and n == 2:
+                self.statusBar().showMessage('内存不足, 已退回分屏模式 (可逐路强行加载)', 5000)
         split = self._split_mode and n == 2
         if self.btn_split is not None:
             # 仅恰好 2 个视频时显示 AB 对比按钮, 其他时候隐藏
@@ -1482,6 +1580,7 @@ class CompareWindow(QMainWindow):
                 rows = math.ceil(n / cols)
             for i in range(n):
                 pane = VideoPane(i, self.vs, self.step, self.pane_host)
+                pane._force_cb = self._force_load_pane
                 self.panes.append(pane)
                 meta = ok_metas[i]
                 self.metas.append(meta)
@@ -1489,6 +1588,14 @@ class CompareWindow(QMainWindow):
                     pane._status = "error"
                     pane._err = "无法打开视频"
                     pane.update()
+                    continue
+                # 内存保护: 可用内存低于阈值时不自动解码, 分屏内提示等用户选择。
+                # 每路加载前实时重读内存(前一路加载后会消耗内存)。
+                free = system_free_mem_mb()
+                if free is not None and free < LOW_MEM_THRESHOLD_MB:
+                    pane.set_deferred(
+                        meta, "系统可用内存 %d MB (< %d MB)"
+                        % (free, LOW_MEM_THRESHOLD_MB))
                     continue
                 src = VideoSource(i, meta, pane._frames, pane._frames_lock)
                 src.frameReady.connect(self._on_frame_ready)
@@ -1513,6 +1620,23 @@ class CompareWindow(QMainWindow):
             self.metas = []
         self._update_time_label()
         self.vs.set_fit()
+
+    def _force_load_pane(self, idx, meta):
+        """用户点「强行加载」: 忽略内存保护, 立即创建解码源并 seek 到当前时间。"""
+        if not (0 <= idx < len(self.panes)):
+            return
+        pane = self.panes[idx]
+        if pane.source is not None or meta is None:
+            return
+        src = VideoSource(idx, meta, pane._frames, pane._frames_lock)
+        src.frameReady.connect(self._on_frame_ready)
+        src.statusChanged.connect(self._on_source_status)
+        pane.set_source(src, meta)
+        if idx < len(self.metas):
+            self.metas[idx] = meta
+        self.seek_all(self._clock_t)
+        self.statusBar().showMessage(
+            '已强行加载 %s (可用内存不足, 多路播放可能卡顿)' % meta["name"], 5000)
 
     def _toggle_split_mode(self):
         if len(self.checked_widgets()) != 2:
