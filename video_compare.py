@@ -1289,18 +1289,6 @@ class CompareWindow(QMainWindow):
         rv.addWidget(tool_widget)
         self.tool_bar_widget = tool_widget
 
-        # 全屏模式下的悬浮退出按钮(窗口右上角, 只在全屏时可见)
-        self.btn_fs_exit = QPushButton('⛶ 退出全屏 (F11 / Esc)', self)
-        self.btn_fs_exit.setToolTip('退出全屏对比模式')
-        self.btn_fs_exit.setCursor(Qt.PointingHandCursor)
-        self.btn_fs_exit.setStyleSheet(
-            'QPushButton { background: rgba(255,255,255,220); color: #1f2937;'
-            ' border: 1px solid rgba(0,0,0,40); border-radius: 14px;'
-            ' padding: 5px 14px; font-size: 12px; }'
-            'QPushButton:hover { background: #ffffff; }')
-        self.btn_fs_exit.setVisible(False)
-        self.btn_fs_exit.clicked.connect(self.toggle_fullscreen_mode)
-
         self.pane_host = QWidget()
         self.pane_host.setAutoFillBackground(True)
         pal = self.pane_host.palette()
@@ -1916,10 +1904,6 @@ class CompareWindow(QMainWindow):
             self.statusBar().setVisible(False)
             self.showFullScreen()
             self.btn_fs.setText('⛶')
-            self.btn_fs_exit.adjustSize()
-            self.btn_fs_exit.move(self.width() - self.btn_fs_exit.width() - 12, 12)
-            self.btn_fs_exit.setVisible(True)
-            self.btn_fs_exit.raise_()
             self._fs_mode = True
             self._fs_poll.start()
         else:
@@ -1935,7 +1919,6 @@ class CompareWindow(QMainWindow):
         if self._fs_prev_left is not None:
             self.left_panel.setVisible(self._fs_prev_left)
         self.btn_fs.setText('⛶')
-        self.btn_fs_exit.setVisible(False)
         self._fs_mode = False
 
     # ---------------- 全屏悬浮控制条 ----------------
