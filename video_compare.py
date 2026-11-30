@@ -1323,10 +1323,7 @@ class CompareWindow(QMainWindow):
         lab = QLabel('视频 (勾选 = 显示分屏, 拖动可排序, 最多 9 个):')
         lab.setObjectName('sectionLabel')
         lv.addWidget(lab)
-        self.video_list = VideoList(self)
-        self.video_list.setObjectName('videoList')
-        self.video_list.setToolTip('拖动视频可调整分屏顺序')
-        lv.addWidget(self.video_list, 1)
+        # 按钮放列表上方: 列表拖到窗口底部时按钮也始终在可视区附近
         grid = QGridLayout()
         grid.setSpacing(4)
         b_add = QPushButton('添加视频...')
@@ -1336,6 +1333,10 @@ class CompareWindow(QMainWindow):
         b_clear.clicked.connect(self.clear_videos)
         grid.addWidget(b_clear, 0, 1)
         lv.addLayout(grid)
+        self.video_list = VideoList(self)
+        self.video_list.setObjectName('videoList')
+        self.video_list.setToolTip('拖动视频可调整分屏顺序')
+        lv.addWidget(self.video_list, 1)
         self.left_panel = left
         splitter.addWidget(left)
 
