@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QLabel, QPushButton, QSlider, QFileDialog, QSizePolicy, QListWidget,
     QListWidgetItem, QCheckBox, QFrame, QSplitter, QStatusBar, QAbstractItemView,
     QDialog, QTextBrowser, QStyle, QToolTip, QRadioButton, QButtonGroup,
+    QStyleOptionSlider,
 )
 
 APP_NAME = "视频对比工具"
@@ -1271,6 +1272,58 @@ class WipePane(QWidget):
             QToolTip.hideText()
 
 
+# ============================================================ 进度条
+class SeekSlider(QSlider):
+    """支持单击跳转的进度条。
+
+    默认 QSlider 点击滑块外区域只会翻页步进, 无法直接跳到点击位置。
+    这里拦截鼠标按下: 点在 groove(滑轨)上时直接把滑块设到该位置并
+    走与拖拽完全相同的 pressed/released 信号链 (pause -> 预览 seek ->
+    松开最终 seek); 点在滑块上则保持原生拖拽行为不变。
+    """
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self._click_jump = False
+
+    def _pos_to_value(self, x):
+        """groove 内横坐标 -> 滑块值 (越界钳到两端)。"""
+        opt = QStyleOptionSlider()
+        self.initStyleOption(opt)
+        groove = self.style().subControlRect(
+            QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, self)
+        if groove.width() <= 0 or opt.maximum <= opt.minimum:
+            return None
+        frac = clamp((x - groove.x()) / groove.width(), 0.0, 1.0)
+        return round(opt.minimum + frac * (opt.maximum - opt.minimum))
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.LeftButton:
+            opt = QStyleOptionSlider()
+            self.initStyleOption(opt)
+            on_handle = self.style().subControlRect(
+                QStyle.CC_Slider, opt, QStyle.SC_SliderHandle,
+                self).contains(ev.position().toPoint())
+            if not on_handle:
+                v = self._pos_to_value(ev.position().x())
+                if v is not None:
+                    self._click_jump = True
+                    self.sliderPressed.emit()   # 复用拖拽入口: 暂停+置拖拽态
+                    self.setValue(v)            # valueChanged -> 预览 seek
+                    ev.accept()
+                    return
+        self._click_jump = False
+        super().mousePressEvent(ev)
+
+    def mouseReleaseEvent(self, ev):
+        if self._click_jump and ev.button() == Qt.LeftButton:
+            self._click_jump = False
+            self.sliderReleased.emit()          # 复用拖拽出口: 最终 seek
+            ev.accept()
+            return
+        super().mouseReleaseEvent(ev)
+
+
 # ============================================================ 主窗口
 class CompareWindow(QMainWindow):
     def __init__(self):
@@ -1368,9 +1421,9 @@ class CompareWindow(QMainWindow):
         b_next.setToolTip('前进一帧 (→ 或分屏右键单击)')
         b_next.clicked.connect(lambda: self.step(+1))
         tool.addWidget(b_next)
-        self.slider = QSlider(Qt.Horizontal)
+        self.slider = SeekSlider(Qt.Horizontal)
         self.slider.setRange(0, 0)
-        self.slider.setToolTip('拖动: 所有视频跳到对应时间点')
+        self.slider.setToolTip('单击/拖动: 所有视频跳到对应时间点')
         self.slider.sliderPressed.connect(self._on_slider_press)
         self.slider.sliderReleased.connect(self._on_slider_release)
         self.slider.valueChanged.connect(self._on_slider_moved)
@@ -1478,7 +1531,7 @@ class CompareWindow(QMainWindow):
         self.btn_play_fs.setToolTip('播放/暂停 (空格)')
         self.btn_play_fs.clicked.connect(self.toggle_play)
         fl.addWidget(self.btn_play_fs)
-        self.slider_fs = QSlider(Qt.Horizontal)
+        self.slider_fs = SeekSlider(Qt.Horizontal)
         self.slider_fs.setRange(0, 0)
         self.slider_fs.setToolTip('拖动: 所有视频跳到对应时间点')
         self.slider_fs.sliderPressed.connect(self._on_slider_press)
