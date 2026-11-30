@@ -12,7 +12,6 @@
 """
 import os
 import math
-import re
 import sys
 import time
 import queue
@@ -24,27 +23,26 @@ import numpy as np
 import av
 
 from PySide6.QtCore import (Qt, QTimer, QElapsedTimer, Signal, QObject, QRectF,
-                            QPointF, QSettings, QSize, QEvent, QPoint, QRect,
+                            QPointF, QSettings, QSize, QEvent, QRect,
                             QMimeData)
 from PySide6.QtGui import QImage, QPainter, QColor, QFont, QFontMetrics, QKeySequence, QShortcut, QPalette, QPixmap, QIcon, QCursor, QDrag
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QGridLayout, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QSlider, QFileDialog, QSizePolicy, QListWidget,
-    QListWidgetItem, QCheckBox, QFrame, QSplitter, QStatusBar, QAbstractItemView,
+    QListWidgetItem, QCheckBox, QFrame, QSplitter, QAbstractItemView,
     QDialog, QTextBrowser, QStyle, QToolTip, QRadioButton, QButtonGroup,
     QStyleOptionSlider,
 )
 
 APP_NAME = "视频对比工具"
 APP_VERSION = "1.0.0.1"     # 重大更新后由用户指定升级
-TOOL_BUILD = "v22.20"       # 内部迭代号: 显示在窗口标题, 便于确认安装的是新构建
+TOOL_BUILD = "v22.21"       # 内部迭代号: 显示在窗口标题, 便于确认安装的是新构建
 MAX_PANES = 9
 LOW_MEM_THRESHOLD_MB = 500   # 系统可用内存低于此值时新分屏暂不自动加载(等用户强行加载)
 FRAME_CACHE = 3          # 每路帧缓存上限(播放时解码线程领先上限)
 WHEEL_STEP = 1.25        # 滚轮缩放系数
 DRAG_THRESH = 5          # 判定拖动的像素阈值
 DECODE_THREADS = 8       # 每路解码线程数 (h264 帧级多线程)
-HW_BACKENDS = ('cuda', 'd3d11va', 'dxva2')   # 硬解后端尝试顺序
 HW_BACKENDS_ALL = ('cuda', 'qsv', 'amf', 'd3d11va', 'dxva2', 'd3d12va')
 # 后端 -> 标题徽章显示名 (cuda 是 NVIDIA 的 NVDEC 引擎)
 HW_LABEL = {'cuda': 'NVDEC', 'qsv': 'QSV', 'amf': 'AMF',
@@ -93,10 +91,6 @@ def app_icon():
 
 def clamp(v, lo, hi):
     return max(lo, min(hi, v))
-
-
-def natural_key(s):
-    return [int(t) if t.isdigit() else t.lower() for t in re.split(r'(\d+)', s)]
 
 
 def system_free_mem_mb():
@@ -2359,10 +2353,6 @@ class CompareWindow(QMainWindow):
             self.metas = []
         self._update_time_label()
         self.vs.set_fit()
-
-    def _hw_setting(self):
-        """当前解码设置: None=软解, 'auto'=自动分配, 或具体后端名。"""
-        return self._hw_mode
 
     def _hw_arg_for_index(self, i, mode=None):
         """第 i 路应使用的硬解后端。

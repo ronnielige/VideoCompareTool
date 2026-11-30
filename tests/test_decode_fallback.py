@@ -14,13 +14,19 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, HERE)
 
+import atexit
+import shutil
+import tempfile
+
 import numpy as np
 import av
 import video_compare as vc
 from PySide6.QtWidgets import QApplication
 
-MEDIA = os.path.join(HERE, "tests", "_tmp_multivid")
-os.makedirs(MEDIA, exist_ok=True)
+# 测试素材放系统临时目录: Windows 下解码器会持有文件句柄,
+# 放在项目目录里删不掉, 会把仓库越跑越脏
+MEDIA = tempfile.mkdtemp(prefix="vc_test_decode_")
+atexit.register(shutil.rmtree, MEDIA, True)
 
 
 def mk_video(name, color, n=120, fps=30):

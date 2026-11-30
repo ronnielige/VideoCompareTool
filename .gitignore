@@ -7,9 +7,10 @@ __pycache__/
 build/
 dist/
 
-# 调试临时文件
+# 调试临时文件 / 测试生成的临时素材
 _dbg*
 _rot*
+_tmp*
 *.png.tmp
 
 # IDE

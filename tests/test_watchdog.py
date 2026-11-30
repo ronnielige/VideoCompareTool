@@ -7,6 +7,7 @@
 """
 import os
 import sys
+import tempfile
 import time
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -37,10 +38,12 @@ def mk_video(path, rgb, n=30, size=(64, 48)):
 
 
 def main():
-    tests_dir = os.path.dirname(os.path.abspath(__file__))
+    # 测试素材放系统临时目录: Windows 下解码器会持有文件句柄,
+    # 放在项目目录里删不掉, 会把仓库越跑越脏
+    tmpdir = tempfile.mkdtemp(prefix="vc_test_wd_")
     vids = []
     for i, c in enumerate([(200, 40, 40), (40, 200, 40), (40, 40, 200)]):
-        p = os.path.join(tests_dir, "_tmp_wd%d.mp4" % i)
+        p = os.path.join(tmpdir, "clip%d.mp4" % i)
         mk_video(p, c)
         vids.append(p)
 
@@ -104,11 +107,8 @@ def main():
     assert bright > 10, "ready 无帧的分屏必须显示'正在解码'文字 (纯黑像素过多)"
     print("场景2 通过: 无帧分屏显示文字提示 (亮像素=%d)" % bright)
 
-    for p in vids:
-        try:
-            os.remove(p)
-        except OSError:
-            pass
+    import shutil
+    shutil.rmtree(tmpdir, ignore_errors=True)
     print("全部通过")
 
 

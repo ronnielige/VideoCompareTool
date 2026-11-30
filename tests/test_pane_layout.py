@@ -7,6 +7,7 @@
 """
 import os
 import sys
+import tempfile
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -52,11 +53,13 @@ def make_win(vids, n_check):
 
 
 def main():
-    tests_dir = os.path.dirname(os.path.abspath(__file__))
+    # 测试素材放系统临时目录: Windows 下解码器会持有文件句柄,
+    # 放在项目目录里删不掉, 会把仓库越跑越脏
+    tmpdir = tempfile.mkdtemp(prefix="vc_test_lay_")
     vids = []
     for i, c in enumerate([(200, 40, 40), (40, 200, 40), (40, 40, 200),
                            (200, 200, 40)]):
-        p = os.path.join(tests_dir, "_tmp_lay%d.mp4" % i)
+        p = os.path.join(tmpdir, "clip%d.mp4" % i)
         mk_video(p, c)
         vids.append(p)
 
@@ -98,11 +101,8 @@ def main():
         "分割模式下合成视图必须可见"
     print("分割模式: 分屏隐藏 + 合成视图可见 正常")
 
-    for p in vids:
-        try:
-            os.remove(p)
-        except OSError:
-            pass
+    import shutil
+    shutil.rmtree(tmpdir, ignore_errors=True)
     print("全部通过")
 
 

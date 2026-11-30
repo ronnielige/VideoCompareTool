@@ -18,7 +18,9 @@
 - **内存保护**：系统可用内存低于 500MB 时新分屏暂不自动解码，分屏内显示提示和「强行加载」按钮，由用户决定是否加载
 - **全屏控制条**：全屏模式下鼠标移到屏幕底部浮现播放 / 暂停与进度条（深色半透明），支持拖动 seek，移开后自动隐藏
 - **旋转视频**：自动读取 rotate 元数据（DISPLAYMATRIX）并转正显示
-- **逐帧步进**：左右键单击帧进 / 帧退，各路独立按自身帧网格步进，快速连点不丢帧
+- **逐帧步进**：左右键帧进 / 帧退，各路独立按自身帧网格步进，快速连点不丢帧
+- **进度条**：单击直接跳转、拖动滑块 seek；鼠标悬浮显示该位置时间点；右键设入 / 出点后循环播放指定片段（竖线可拖动、悬浮 ✕ 删除）
+- **跨屏定位准星**：鼠标停在任一分屏时，其余分屏在相同内容位置画出橙色准星，便于对齐细节
 - **便捷体验**：拖放文件 / 文件夹添加、打开目录跨启动记忆、添加后默认勾选前两个、F11 全屏、F1 帮助（含完整快捷键表）
 - **打包分发**：附单文件安装器（安装 + 桌面 / 开始菜单快捷方式）
 
@@ -28,11 +30,11 @@
 |---|---|
 | 空格 | 播放 / 暂停 |
 | ← / → | 帧退 / 帧进 |
-| 左键单击分屏 | 帧进 |
-| 右键单击分屏 | 帧退 |
+| 单击进度条 | 跳转到该时间点 |
+| 进度条右键 | 设入点 / 出点（循环播放该片段） |
 | 滚轮 | 缩放（以鼠标位置为中心） |
 | 拖拽 | 平移画面 |
-| 双击 | 归位适配窗口 |
+| 双击 | 适配窗口 ↔ 100% 像素切换 |
 | F | 适配窗口 |
 | 1 | 1:1 像素显示 |
 | ⇔ AB 对比 | 恰好勾选 2 个视频时可用，拖动分割线对比 |
@@ -43,7 +45,9 @@
 
 ### 方式一：安装器（推荐）
 
-运行 `视频文件夹对比工具.exe`，按提示安装（默认安装到 `%LOCALAPPDATA%\Programs\视频对比工具`），自动创建桌面和开始菜单快捷方式。
+运行 `视频对比工具.exe`（安装包），按提示安装（默认安装到 `%LOCALAPPDATA%\Programs\视频对比工具`），自动创建桌面和开始菜单快捷方式。
+
+> 窗口标题会显示内部迭代号（如 `视频对比工具 (v22.20)`），可据此确认装的是不是最新构建。
 
 ### 方式二：从源码运行
 
@@ -56,17 +60,17 @@ python video_compare.py [视频文件或目录...]
 
 ## 构建
 
-```bash
-# 主程序 (onedir)
-python -m PyInstaller --noconfirm --onedir --windowed --icon icon.ico ^
-    --add-data "icon.png;." --add-data "icon.ico;." --name 视频对比工具 video_compare.py
+两个 spec 均已就绪，直接按顺序打包即可（安装包内嵌上一步的 onedir 产物）：
 
-# 单文件安装器 (内嵌 onedir 产物)
-python -m PyInstaller --noconfirm --onefile --windowed --icon icon.ico ^
-    --name 视频文件夹对比工具 --add-data "dist/视频对比工具;payload" installer.py
+```bash
+python -m PyInstaller --noconfirm "视频对比工具.spec"          # 主程序 (onedir)
+python -m PyInstaller --noconfirm "视频对比工具安装程序.spec"    # 单文件安装包
 ```
 
-> Linux / macOS 下 `--add-data` 的分隔符用 `:`。
+产物：`dist/视频对比工具/`（免安装版）、`dist/视频对比工具.exe`（安装包）。
+
+> 改动代码后打包若「秒完成」且 exe 时间戳没变，是 PyInstaller 增量缓存导致的假构建 ——
+> 先 `rm -rf build/视频对比工具 build/视频对比工具安装程序` 再全量重建。
 
 ## 常见问题
 
@@ -81,15 +85,17 @@ python -m PyInstaller --noconfirm --onefile --windowed --icon icon.ico ^
 ## 项目结构
 
 ```
-video_compare.py     # 主程序 (全部功能单文件实现)
-installer.py         # 单文件安装器 (解包 onedir 产物 + 快捷方式)
-icon.ico/.png/.png   # 应用图标 (标题栏 / 任务栏 / exe 嵌入)
-tests/               # 离屏自动化测试 (offscreen 平台, 无需显示器)
+video_compare.py           # 主程序 (全部功能单文件实现)
+installer.py               # 单文件安装器 (解包 onedir 产物 + 快捷方式)
+视频对比工具.spec           # 主程序打包配置 (onedir)
+视频对比工具安装程序.spec    # 安装包打包配置 (onefile, 内嵌 onedir)
+icon.ico/.png/icon_512.png # 应用图标 (标题栏 / 任务栏 / exe 嵌入)
+tests/                     # 离屏自动化测试 (offscreen 平台, 无需显示器)
 ```
 
 ## 测试
 
-测试基于 `QT_QPA_PLATFORM=offscreen` 离屏运行，部分用例需要本地视频文件，路径在脚本开头的 `VIDS` 常量中按需修改：
+全部用例基于 `QT_QPA_PLATFORM=offscreen` 离屏运行，测试素材自动生成到系统临时目录（不污染仓库），需要外部视频的用例在脚本开头按需改路径：
 
 ```bash
 cd tests
@@ -101,7 +107,16 @@ python test_ui_toolbar.py         # 工具栏与默认勾选
 python test_rotation_and_ui.py    # 路径悬浮 / 旋转视频 / AB 按钮
 python test_help.py               # 帮助按钮与内容
 python test_installer_done.py     # 安装器「完成」行为
+python test_pane_layout.py        # 勾选 N 路 -> N 个分屏可见且已布局
+python test_decode_fallback.py    # 硬解失败回退软解 / 播放命令重启
+python test_watchdog.py           # 解码无响应自愈 / 无帧提示
+python test_loop_points.py        # 进度条入出点循环
+python test_slider_click_seek.py  # 进度条单击跳转
+python test_hover_crosshair.py    # 跨屏准星
+python test_drag_reorder.py       # 拖动重排
 ```
+
+> 批量执行：`for t in test_*.py; do python "$t" || echo "FAIL $t"; done`
 
 ## 设计说明（关键机制）
 

@@ -63,7 +63,6 @@ assert wait_barrier(), "分割模式栅栏未完成"
 wp = win._wipe_pane
 pm = wp.grab()                     # grab 按 widget 真实尺寸出图, 无布局时序问题
 img = pm.toImage()
-img.save("_dbg_test_wipe.png")
 WW, WH = img.width(), img.height()
 print("3. wipe grab 尺寸: %dx%d" % (WW, WH))
 

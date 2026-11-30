@@ -85,16 +85,6 @@ pts, arr = pane._disp
 assert arr.shape == (1800, 2400, 3), f'帧形状 {arr.shape} 应为 (1800,2400,3) 横屏'
 print('6. 旋转视频解码帧形状 (1800,2400,3) = 转正后横屏 OK')
 
-# 画面转正验证: 保存帧人工核对(上方应是天花板/管道)
-try:
-    import numpy as np
-    small = arr[::8, ::8]
-    from PIL import Image
-    Image.fromarray(small).save('_rot_final_check.png')
-    print('7. 帧已保存 _rot_final_check.png (人工核对方向)')
-except Exception as e:
-    print('7. 保存帧失败(不影响):', e)
-
 # ---------- 3. 帮助按钮图标 ----------
 help_btns = [b for b in win.findChildren(QPushButton)
              if b.toolTip() and '使用帮助' in b.toolTip()]
