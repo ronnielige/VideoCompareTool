@@ -1,0 +1,103 @@
+# 视频对比工具 (VideoCompareTool)
+
+多视频同步对比播放工具，面向超分 / 增强算法的效果验收场景：将同一源视频经不同算法（或商用软件）处理后的多个版本加载到分屏中，帧级同步播放、逐帧对比、局部缩放检查细节差异。
+
+基于 **PySide6 + PyAV**（进程内 ffmpeg libav 解码），单文件实现，无需额外依赖服务。
+
+![icon](icon_512.png)
+
+## 功能特性
+
+- **多分屏对比**：最多 6 路视频同时分屏显示，左侧列表勾选即时切换参与对比的视频
+- **帧级同步**：每路独立解码线程 + 主时钟统一调度，**帧栅栏机制**保证 seek / 帧进时所有分屏等全部解码到齐后一次性同帧切换，消除分屏间先后切换的割裂感
+- **同步优先于实时**：解码性能不足时自动降低播放速度，优先保证多屏间画面同步
+- **分割（AB）对比**：恰好勾选 2 个视频时可用「⇔ AB 对比」，两个视频合为一屏，中间分割线可拖拽，对比同一内容区域的不同部分
+- **缩放 / 平移**：滚轮缩放、拖拽平移、双击归位；QPixmap 键控缓存 + 源裁剪绘制，4K 视频下依然流畅
+- **多分辨率归一**：不同分辨率视频以像素数最高的一路为基准归一，所有分屏显示同一内容区域，右下角徽章显示相对各路原生像素的缩放比例
+- **实时帧率**：播放中每个分屏右上角显示实测显示帧率（fps 徽章），解码掉帧一目了然
+- **旋转视频**：自动读取 rotate 元数据（DISPLAYMATRIX）并转正显示
+- **逐帧步进**：左右键单击帧进 / 帧退，各路独立按自身帧网格步进，快速连点不丢帧
+- **便捷体验**：拖放文件 / 文件夹添加、打开目录跨启动记忆、添加后默认勾选前两个、F11 全屏、F1 帮助（含完整快捷键表）
+- **打包分发**：附单文件安装器（安装 + 桌面 / 开始菜单快捷方式）
+
+## 快捷键
+
+| 快捷键 | 功能 |
+|---|---|
+| 空格 | 播放 / 暂停 |
+| ← / → | 帧退 / 帧进 |
+| 左键单击分屏 | 帧进 |
+| 右键单击分屏 | 帧退 |
+| 滚轮 | 缩放（以鼠标位置为中心） |
+| 拖拽 | 平移画面 |
+| 双击 | 归位适配窗口 |
+| F | 适配窗口 |
+| 1 | 1:1 像素显示 |
+| ⇔ AB 对比 | 恰好勾选 2 个视频时可用，拖动分割线对比 |
+| F11 / Esc | 进入 / 退出全屏 |
+| F1 | 使用帮助 |
+
+## 安装
+
+### 方式一：安装器（推荐）
+
+运行 `视频文件夹对比工具.exe`，按提示安装（默认安装到 `%LOCALAPPDATA%\Programs\视频对比工具`），自动创建桌面和开始菜单快捷方式。
+
+### 方式二：从源码运行
+
+```bash
+pip install PySide6 av numpy pillow
+python video_compare.py [视频文件或目录...]
+```
+
+要求：Python 3.10+，Windows / macOS / Linux 均可运行（打包脚本以 Windows 为例）。
+
+## 构建
+
+```bash
+# 主程序 (onedir)
+python -m PyInstaller --noconfirm --onedir --windowed --icon icon.ico ^
+    --add-data "icon.png;." --add-data "icon.ico;." --name 视频对比工具 video_compare.py
+
+# 单文件安装器 (内嵌 onedir 产物)
+python -m PyInstaller --noconfirm --onefile --windowed --icon icon.ico ^
+    --name 视频文件夹对比工具 --add-data "dist/视频对比工具;payload" installer.py
+```
+
+> Linux / macOS 下 `--add-data` 的分隔符用 `:`。
+
+## 项目结构
+
+```
+video_compare.py     # 主程序 (全部功能单文件实现)
+installer.py         # 单文件安装器 (解包 onedir 产物 + 快捷方式)
+icon.ico/.png/.png   # 应用图标 (标题栏 / 任务栏 / exe 嵌入)
+tests/               # 离屏自动化测试 (offscreen 平台, 无需显示器)
+```
+
+## 测试
+
+测试基于 `QT_QPA_PLATFORM=offscreen` 离屏运行，部分用例需要本地视频文件，路径在脚本开头的 `VIDS` 常量中按需修改：
+
+```bash
+cd tests
+python test_sync_render.py        # 多分屏同帧同步渲染
+python test_step_sync.py          # 帧步进同步 / 连点不丢帧
+python test_play_after_seek.py    # seek / 帧进后播放正常
+python test_fps_badge.py          # 实时帧率徽章
+python test_ui_toolbar.py         # 工具栏与默认勾选
+python test_rotation_and_ui.py    # 路径悬浮 / 旋转视频 / AB 按钮
+python test_help.py               # 帮助按钮与内容
+python test_installer_done.py     # 安装器「完成」行为
+```
+
+## 设计说明（关键机制）
+
+- **帧栅栏同步**：seek 后各路解码完成只入缓存不绘制，全部到齐（或超时兜底，迟到路径到齐后补一次统一刷新）才在同一渲染点取帧 + 全体 repaint
+- **seek 代数标记**：旧 seek 的迟到完成通知不会错误满足新栅栏，快速连点不错乱
+- **虚拟分辨率坐标系**：所有分屏共用 ViewState（zoom / center / fit），每路按归一系数换算，缩放平移天然联动
+- **解码线程状态机**：seek 命令合并时保留 play 请求、播放起步清空遗留帧全速爬行，避免「seek 后播不动」
+
+## License
+
+仅供内部工具使用。

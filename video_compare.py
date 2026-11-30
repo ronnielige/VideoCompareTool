@@ -1,0 +1,1817 @@
+# -*- coding: utf-8 -*-
+"""
+视频对比工具 v2 —— 最多 6 个视频分屏同步对比
+- 左侧视频列表(可勾选/拖动排序/移除), 分屏数量随勾选实时切换 (1~6)
+- 主时钟按时间戳驱动, 并跟随最慢一路解码进度 -> 帧级同步(不同码率/编码器输出也能对齐)
+- 解码线程多线程软解 (h264 4K50 单线程 18fps -> 8 线程 95fps)
+- 滚轮缩放 / 左键拖拽平移 / 双击切换 适配窗口 <-> 100%; 顶部进度条拖动全路 seek
+- 右键单击=帧进, 左键单击=帧退; 空格=播放/暂停, <- / -> 帧步进
+- F11 全屏对比模式: 只留分屏, Esc 退出
+- 解码: PyAV(进程内 libav), 每路视频独立解码线程
+"""
+import os
+import math
+import re
+import sys
+import time
+import queue
+import threading
+from collections import deque
+from pathlib import Path
+
+import numpy as np
+import av
+
+from PySide6.QtCore import Qt, QTimer, QElapsedTimer, Signal, QObject, QRectF, QPointF, QSettings, QSize
+from PySide6.QtGui import QImage, QPainter, QColor, QFont, QFontMetrics, QKeySequence, QShortcut, QPalette, QPixmap, QIcon
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QGridLayout, QVBoxLayout, QHBoxLayout,
+    QLabel, QPushButton, QSlider, QFileDialog, QSizePolicy, QListWidget,
+    QListWidgetItem, QCheckBox, QFrame, QSplitter, QStatusBar, QAbstractItemView,
+    QDialog, QTextBrowser, QStyle,
+)
+
+APP_NAME = "视频对比工具"
+MAX_PANES = 6
+FRAME_CACHE = 3          # 每路帧缓存上限(播放时解码线程领先上限)
+WHEEL_STEP = 1.25        # 滚轮缩放系数
+DRAG_THRESH = 5          # 判定拖动的像素阈值
+DECODE_THREADS = 8       # 每路解码线程数 (h264 帧级多线程)
+
+
+def resource_path(name):
+    """资源文件路径: 源码运行用脚本目录, PyInstaller 打包后用解包目录。"""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, name)
+
+
+def app_icon():
+    """应用图标(窗口标题栏/任务栏): 多尺寸 ico, 缺失时退回 png。"""
+    ico = resource_path("icon.ico")
+    if os.path.isfile(ico):
+        return QIcon(ico)
+    return QIcon(resource_path("icon.png"))
+
+
+def clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+def natural_key(s):
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r'(\d+)', s)]
+
+
+# ------------------------------------------------------------ 帮助窗口
+_HELP_STYLE = (
+    '<style>'
+    'body { font-family: "Microsoft YaHei", sans-serif; font-size: 13px; color: #2b3440; }'
+    'h1 { font-size: 17px; color: #16324f; margin: 2px 0 10px 0; }'
+    'h2 { font-size: 14px; color: #24527d; margin: 16px 0 6px 0; }'
+    'li { margin: 3px 0; }'
+    'table { border-collapse: collapse; width: 100%; }'
+    'td { padding: 4px 8px; border-bottom: 1px solid #e4e8ee; vertical-align: top; }'
+    'td.k { color: #1b4b7a; font-weight: 600; white-space: nowrap; width: 130px; }'
+    '</style>'
+)
+
+_HELP_HTML = _HELP_STYLE + '''
+<h1>视频对比工具 - 使用帮助</h1>
+
+<h2>功能说明</h2>
+<ul>
+<li><b>添加视频</b>：点「打开视频」按钮，或直接把视频文件 / 文件夹拖进窗口（记住上次打开的目录）。</li>
+<li><b>切换分屏</b>：勾选左侧列表实时切换分屏，最多 6 路；添加后自动勾选前两个直接进入对比。</li>
+<li><b>同步播放</b>：所有分屏帧级时间戳对齐，解码慢时自动等最慢一路，同步优先于实时。</li>
+<li><b>帧进 / 帧退</b>：← / → 快捷键，或在画面上<b>左键单击 = 帧退、右键单击 = 帧进</b>；所有分屏等全部解码到齐后一次性同帧切换。</li>
+<li><b>进度条</b>：拖动 / 点击后所有分屏跳到同一时间点。</li>
+<li><b>AB 对比 (单屏)</b>：⇔ 按钮（恰好勾选 2 个视频时才会显示），两个视频合为一屏，拖中间分割线左右比较不同区域，滚轮 / 拖拽 / 双击同分屏。</li>
+<li><b>自动旋转</b>：带旋转元数据的视频（手机竖拍 / Rokid 眼镜等）自动转正显示，画面方向正常。</li>
+<li><b>缩放平移</b>：滚轮以鼠标为中心缩放，拖拽平移，所有分屏显示同一区域；双击在 适配 / 100% 间切换。</li>
+<li><b>缩放徽章</b>：每个分屏右下角显示相对该路视频原生像素的缩放比例。</li>
+<li><b>实时帧率</b>：播放中每个分屏右上角显示实测显示帧率（绿色 fps 徽章，暂停/帧进时隐藏）。</li>
+<li><b>多分辨率归一</b>：分辨率不同的视频自动以最高分辨率为基准归一，画面内容区域一致。</li>
+<li><b>全屏对比</b>：F11 只保留分屏，F11 或 Esc 退出。</li>
+</ul>
+
+<h2>快捷键</h2>
+<table>
+<tr><td class="k">空格</td><td>播放 / 暂停</td></tr>
+<tr><td class="k">← / →</td><td>后退 / 前进一帧（所有分屏同步）</td></tr>
+<tr><td class="k">分屏左键单击</td><td>后退一帧</td></tr>
+<tr><td class="k">分屏右键单击</td><td>前进一帧</td></tr>
+<tr><td class="k">滚轮</td><td>以鼠标为中心缩放</td></tr>
+<tr><td class="k">拖拽</td><td>平移画面</td></tr>
+<tr><td class="k">双击分屏</td><td>适配窗口 ↔ 100% 切换</td></tr>
+<tr><td class="k">F</td><td>适配窗口</td></tr>
+<tr><td class="k">1</td><td>100% 像素显示</td></tr>
+<tr><td class="k">F11</td><td>进入 / 退出全屏对比模式</td></tr>
+<tr><td class="k">Esc</td><td>退出全屏</td></tr>
+<tr><td class="k">F1</td><td>打开本帮助</td></tr>
+</table>
+'''
+
+
+def show_help_dialog(parent=None):
+    """模态帮助窗口: 功能项 + 快捷键。"""
+    dlg = QDialog(parent)
+    dlg.setWindowTitle('使用帮助 - %s' % APP_NAME)
+    if parent is not None:
+        dlg.setWindowIcon(parent.windowIcon())
+    dlg.resize(640, 660)
+    lay = QVBoxLayout(dlg)
+    lay.setContentsMargins(14, 14, 14, 12)
+    tb = QTextBrowser()
+    tb.setFrameShape(QFrame.NoFrame)
+    tb.setHtml(_HELP_HTML)
+    lay.addWidget(tb, 1)
+    row = QHBoxLayout()
+    row.addStretch(1)
+    b_close = QPushButton('关闭')
+    b_close.setFixedWidth(88)
+    b_close.clicked.connect(dlg.accept)
+    row.addWidget(b_close)
+    lay.addLayout(row)
+    dlg.exec()
+
+
+def open_video_meta(path):
+    """打开视频, 返回元数据 dict。失败抛异常。"""
+    ctn = av.open(path)
+    try:
+        st = ctn.streams.video[0]
+    except IndexError:
+        ctn.close()
+        raise ValueError("文件中没有视频流: %s" % path)
+    fps = 30.0
+    try:
+        fps = float(st.average_rate)
+    except Exception:
+        try:
+            fps = float(st.guessed_rate)
+        except Exception:
+            pass
+    if not fps or fps <= 0 or fps != fps:
+        fps = 30.0
+    dur = None
+    try:
+        if st.duration is not None:
+            dur = float(st.duration * st.time_base)
+    except Exception:
+        pass
+    if dur is None and ctn.duration is not None:
+        dur = ctn.duration / float(av.time_base)
+    # 旋转探测: 解码首帧读 DISPLAYMATRIX (逆时针度数)。
+    # 带 rotate 元数据的视频(手机竖拍/Rokid 等)存储是横倒的,
+    # 显示前需按角度旋转回来。
+    rotation = 0
+    try:
+        for fr in ctn.decode(video=0):
+            r = int(round(getattr(fr, "rotation", 0) or 0)) % 360
+            if r % 90 == 0:
+                rotation = r
+            break
+    except Exception:
+        rotation = 0
+    w = st.codec_context.width
+    h = st.codec_context.height
+    if rotation in (90, 270):       # 90/270 时显示宽高互换
+        w, h = h, w
+    meta = {
+        "path": str(path),
+        "name": Path(path).name,
+        "fps": fps,
+        "duration": dur,
+        "width": w,
+        "height": h,
+        "time_base": float(st.time_base),
+        "rotation": rotation,       # 逆时针度数(0/90/180/270), 显示前旋转
+    }
+    return meta
+
+
+# ============================================================ 解码线程
+class VideoSource(QObject):
+    """一路视频的解码线程封装。UI 通过命令队列交互, 帧写共享缓存。"""
+    frameReady = Signal(int, float, object)   # pane_idx, pts, seek 代数(gen)
+    statusChanged = Signal(int, str)     # pane_idx, 'error:..' / 'eof'
+
+    def __init__(self, idx, meta, frames, frames_lock):
+        super().__init__()
+        self.idx = idx
+        self.meta = meta
+        self.frames = frames             # 与 VideoPane 共享的 list, 元素 (pts, ndarray)
+        self.frames_lock = frames_lock
+        self._cmd = queue.Queue()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self.mode = "idle"               # idle / seeking / playing / eof
+        self._decoded_pts = None         # 最新解码到的 pts (线程写, UI 读)
+        self._thread.start()
+
+    # ---------- UI 调用的接口 ----------
+    def request_seek(self, t, gen=None):
+        self.mode = "seeking"
+        self._clear_frames()
+        self._cmd.put(("seek", (float(t), gen)))
+
+    def request_play(self, t):
+        self.mode = "playing"
+        self._decoded_pts = float(t)     # 播放起点, 防止时钟领跑
+        # 丢弃 seek 遗留帧(pts=播放点): 否则起步爬行帧(pts 更小)会被它挡在
+        # display_at 的消费规则之外, 缓存被 seek 帧占位导致爬行被背压节流
+        self._clear_frames()
+        self._cmd.put(("play", float(t)))
+
+    def stop(self):
+        self.mode = "idle"   # 打断播放/背压循环, 保证线程能取到 stop 命令
+        self._cmd.put(("stop", None))
+
+    def decoded_pts(self):
+        return self._decoded_pts
+
+    def _clear_frames(self):
+        with self.frames_lock:
+            del self.frames[:]
+
+    # ---------- 解码线程 ----------
+    def _run(self):
+        try:
+            ctn = av.open(self.meta["path"])
+            st = ctn.streams.video[0]
+            cc = st.codec_context
+            cc.thread_count = DECODE_THREADS
+            if DECODE_THREADS > 1:
+                cc.thread_type = av.codec.context.ThreadType.FRAME
+        except Exception as e:
+            self.statusChanged.emit(self.idx, "error:%s" % e)
+            return
+        tb = float(st.time_base)
+        try:
+            while True:
+                try:
+                    kind, arg = self._cmd.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                if kind == "stop":
+                    break
+                if kind == "seek":
+                    # 命令合并: 拖进度条时队列里可能积压多个 seek, 只执行最新的。
+                    # 非 seek 命令(如 play)不能丢弃, 暂存后按序放回——
+                    # 否则 seek 期间到达的播放请求会被吞掉, 播不动
+                    arg, gen = arg
+                    deferred = []
+                    while True:
+                        try:
+                            kind2, arg2 = self._cmd.get_nowait()
+                        except queue.Empty:
+                            break
+                        if kind2 == "stop":
+                            return
+                        if kind2 == "seek":
+                            arg, gen = arg2
+                        else:
+                            deferred.append((kind2, arg2))
+                    for d in deferred:
+                        self._cmd.put(d)
+                    arr, pts = self._decode_at(ctn, st, tb, arg)
+                    if arr is not None:
+                        self._decoded_pts = pts
+                        self._push(pts, arr)
+                        self.frameReady.emit(self.idx, pts, gen)
+                        # seek 期间 UI 可能已下发播放请求(mode=playing),
+                        # 不能覆盖: 否则随后的 play 命令到达时循环立即退出,
+                        # 播放请求被吞 -> seek 后按空格播不动
+                        if self.mode != "playing":
+                            self.mode = "idle"
+                    else:
+                        self.mode = "eof"
+                        self.statusChanged.emit(self.idx, "eof")
+                elif kind == "play":
+                    self._play_from(ctn, st, tb, arg)
+                    if self.mode == "playing":
+                        self.mode = "eof"
+                        self.statusChanged.emit(self.idx, "eof")
+        finally:
+            try:
+                ctn.close()
+            except Exception:
+                pass
+
+    def _rotate(self, arr):
+        """按元数据旋转角(逆时针度数)转正画面。np.rot90 逆时针 k=1 对应 90°。"""
+        r = self.meta.get("rotation", 0) if self.meta else 0
+        if r:
+            arr = np.ascontiguousarray(np.rot90(arr, (r // 90) % 4))
+        return arr
+
+    def _decode_at(self, ctn, st, tb, t):
+        """seek 到 t, 返回 (pts<=t 的最后一帧 ndarray, pts)。找不到返回 (None, None)。"""
+        try:
+            ctn.seek(int(t / tb), stream=st, backward=True, any_frame=False)
+        except Exception:
+            return None, None
+        best, best_pts = None, None
+        for fr in ctn.decode(video=0):
+            pts = float(fr.pts * tb) if fr.pts is not None else 0.0
+            if pts > t + 1e-6:
+                break
+            best, best_pts = fr, pts
+        if best is None:  # 落在首帧之前
+            try:
+                ctn.seek(0, stream=st, backward=True, any_frame=False)
+                for fr in ctn.decode(video=0):
+                    best, best_pts = fr, float(fr.pts * tb)
+                    break
+            except Exception:
+                pass
+        if best is None:
+            return None, None
+        arr = self._rotate(np.ascontiguousarray(best.to_ndarray(format="rgb24")))
+        return arr, best_pts
+
+    def _play_from(self, ctn, st, tb, t):
+        """从 t 开始顺序解码, 持续 append 到帧缓存(带背压), 直到新命令/EOF。"""
+        try:
+            ctn.seek(int(t / tb), stream=st, backward=True, any_frame=False)
+        except Exception:
+            # 网络容器偶发 seek 失败: 重试一次; 仍失败则从当前位置继续解码,
+            # 不能静默 return——mode 停在 playing 且不产帧会导致时钟/画面冻结
+            try:
+                ctn.seek(int(t / tb), stream=st, backward=True, any_frame=False)
+            except Exception:
+                pass
+        # 丢弃起步前的遗留帧(seek 定格帧/上一段播放帧): 起步爬行帧 pts 更小,
+        # 若被遗留帧(播放点)占着消费位, 缓存腾不出, 爬行会被背压节流到极慢
+        self._clear_frames()
+        gen = ctn.decode(video=0)
+        while self.mode == "playing":
+            try:
+                kind, arg = self._cmd.get_nowait()
+            except queue.Empty:
+                kind = None
+            if kind == "stop":
+                self.mode = "idle"
+                return
+            if kind == "seek":
+                self.mode = "seeking"
+                st_t, st_gen = arg
+                arr, pts = self._decode_at(ctn, st, tb, st_t)
+                if arr is not None:
+                    self._decoded_pts = pts
+                    self._push(pts, arr)
+                    self.frameReady.emit(self.idx, pts, st_gen)
+                    # 同 _run.seek: UI 可能在 seek 期间下发了新的播放请求,
+                    # 不覆盖 mode=playing (seek 后的帧由 display_at 自然显示)
+                    if self.mode != "playing":
+                        self.mode = "idle"
+                else:
+                    self.mode = "eof"
+                    self.statusChanged.emit(self.idx, "eof")
+                return
+            if kind == "play":
+                continue
+            try:
+                fr = next(gen)
+            except StopIteration:
+                return  # EOF
+            except Exception as e:
+                self.statusChanged.emit(self.idx, "error:%s" % e)
+                return
+            pts = float(fr.pts * tb) if fr.pts is not None else 0.0
+            arr = self._rotate(np.ascontiguousarray(fr.to_ndarray(format="rgb24")))
+            self._decoded_pts = pts
+            self._push(pts, arr)
+            # 背压: 缓存满时等 UI 消费
+            while self.mode == "playing" and len(self.frames) >= FRAME_CACHE:
+                time.sleep(0.004)
+
+    def _push(self, pts, arr):
+        with self.frames_lock:
+            self.frames.append((pts, arr))
+            while len(self.frames) > FRAME_CACHE:
+                self.frames.pop(0)
+
+
+class ViewState:
+    """所有分屏共享的缩放/中心点, 参照图片对比工具的联动方式。"""
+
+    def __init__(self):
+        self.zoom = 1.0
+        self.cx = 0.0
+        self.cy = 0.0
+        self.fit = True
+        self.watchers = []
+        self.on_change = None            # UI 同步回调(更新缩放chip等)
+        # 多视频分辨率归一基准: zoom/center 以最高分辨率视频的像素坐标为准(0=未设)
+        self.base_w = 0
+        self.base_h = 0
+
+    def notify(self):
+        for w in self.watchers:
+            w.update()
+        if self.on_change:
+            self.on_change()
+
+    def set_fit(self):
+        self.fit = True
+        self.notify()
+
+    def set_100(self, img_w, img_h, anchor=None):
+        self.fit = False
+        self.zoom = 1.0
+        if anchor is None:
+            self.cx, self.cy = img_w / 2.0, img_h / 2.0
+        else:
+            self.cx, self.cy = anchor
+        self.notify()
+
+
+# ============================================================ 左栏视频列表
+class VideoListItemWidget(QWidget):
+    removeClicked = Signal(object)
+
+    def __init__(self, path, checked=True, parent=None):
+        super().__init__(parent)
+        self.path = str(path)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(6, 3, 2, 3)
+        lay.setSpacing(6)
+        self.checkbox = QCheckBox(Path(path).name)
+        self.checkbox.setChecked(checked)
+        self.checkbox.setCursor(Qt.PointingHandCursor)
+        self.checkbox.setToolTip('勾选 = 参与对比分屏')
+        # 悬浮显示完整绝对路径(文件名可能被截断)
+        self.setToolTip(self.path)
+        self.checkbox.setToolTip(self.path + '\n\n勾选 = 参与对比分屏')
+        lay.addWidget(self.checkbox, 1)
+        btn = QPushButton('✕')
+        btn.setFixedSize(20, 20)
+        btn.setStyleSheet('QPushButton{border:none;color:#888;padding:0;}'
+                          'QPushButton:hover{color:#e55;}')
+        btn.setToolTip('从列表移除该视频')
+        btn.clicked.connect(lambda: self.removeClicked.emit(self))
+        lay.addWidget(btn)
+
+
+class VideoList(QListWidget):
+    """支持拖动重排序的视频列表 (分屏顺序跟随列表顺序)。"""
+
+    def __init__(self, win, parent=None):
+        super().__init__(parent)
+        self.win = win
+        self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.setDefaultDropAction(Qt.MoveAction)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+
+    def dropEvent(self, e):
+        e.accept()
+        src = self.currentRow()
+        if src < 0 or src >= len(self.win.videos):
+            return
+        pos = e.position().toPoint()
+        target_item = self.itemAt(pos)
+        if target_item is None:
+            dst = self.count()
+        else:
+            r = self.visualItemRect(target_item)
+            dst = self.row(target_item)
+            if pos.y() > r.center().y():
+                dst += 1
+        if dst > src:
+            dst -= 1
+        if dst == src:
+            return
+        entry = self.win.videos.pop(src)
+        self.win.videos.insert(dst, entry)
+        self.win.rebuild_video_list()
+        self.win.rebuild_panes()
+
+
+# ============================================================ 分屏
+class VideoPane(QWidget):
+    """单分屏: 显示一帧画面, 支持缩放/平移/双击切换, 单击帧步进。"""
+
+    def __init__(self, idx, view_state, step_cb, parent=None):
+        super().__init__(parent)
+        self.idx = idx
+        self.vs = view_state
+        self.vs.watchers.append(self)
+        self._step_cb = step_cb          # step_cb(+1/-1)
+        self.source = None
+        self.meta = None
+        self._status = "empty"           # empty/ready/error/eof
+        self._err = ""
+        self._disp = None                # (pts, ndarray) 当前显示帧
+        self._pm_pts = None
+        self._pm = None                  # 当前帧的 QPixmap(设备优化格式, 绘制零转换)
+        self._frames = []
+        self._frames_lock = threading.Lock()
+        self._play_t0 = None             # 播放起点(追帧过滤用), pause/seek 时清除
+        self._fps_marks = deque(maxlen=48)   # 播放中画面切换时刻(实测帧率)
+        self._fps_playing = False        # 上一次 display_at 时的播放状态(检测起步清零)
+        self._press_pos = None
+        self._press_button = None
+        self._moved = False
+        self._pan_from = None
+        self.setMinimumSize(120, 90)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setFocusPolicy(Qt.NoFocus)
+        # paintEvent 每次都完整填满不透明背景, 免去与窗口底色的混合(与图片工具一致)
+        self.setAttribute(Qt.WA_OpaquePaintEvent)
+
+    # ---------- 资源管理 ----------
+    def set_source(self, source, meta):
+        self.clear_source()
+        self.source = source
+        self.meta = meta
+        self._status = "ready"
+        self._disp = None
+        self._pm = None
+        self._pm_pts = None
+        self.update()
+
+    def clear_source(self):
+        if self.source is not None:
+            self.source.stop()
+        self.source = None
+        self.meta = None
+        self._status = "empty"
+        self._disp = None
+        self._pm = None
+        self._pm_pts = None
+        self.update()
+
+    # ---------- 帧显示(主时钟每 tick 调用) ----------
+    def display_at(self, t):
+        """显示 pts<=t 的最新缓存帧; 返回显示内容是否变化。"""
+        if self.source is None:
+            return False
+        half = 0.5 / max(self.meta["fps"], 1.0) if self.meta else 0.0
+        target = None
+        with self._frames_lock:
+            for pts, arr in self._frames:
+                # 容差半帧: 有的视频首帧 pts>0 (如 0.0019), 严格 0 会一直空屏
+                if pts <= t + half + 1e-6:
+                    target = (pts, arr)
+            if target is not None:
+                # 消费: 丢掉已显示之前的旧帧, 腾出缓存让解码线程继续推帧
+                self._frames[:] = [f for f in self._frames if f[0] >= target[0]]
+        # 追帧过滤: 播放起步时解码从 keyframe 爬向播放点, 中间的旧帧(早于播放起点)
+        # 不显示, 保持 seek 时的画面, 避免起步闪播
+        if target is not None and self._play_t0 is not None:
+            if target[0] < self._play_t0 - half:
+                target = None
+        changed = False
+        if target is not None and (self._disp is None or target[0] != self._disp[0]):
+            self._disp = target
+            changed = True
+        # 实测播放帧率: 仅播放中且画面切换时记录时刻(起步/续播清零重计)
+        playing = bool(getattr(self.window(), "playing", False))
+        if playing and changed:
+            if not self._fps_playing:
+                self._fps_marks.clear()
+                self._fps_playing = True
+            self._fps_marks.append(time.monotonic())
+        elif not playing:
+            self._fps_playing = False
+        return changed
+
+    def measured_fps(self):
+        """近约 1s 的实测显示帧率; 样本不足返回 None。"""
+        m = self._fps_marks
+        if len(m) < 2:
+            return None
+        span = m[-1] - m[0]
+        if span < 0.25:
+            return None
+        return (len(m) - 1) / span
+
+    def displayed_pts(self):
+        return self._disp[0] if self._disp else None
+
+    def needs_frame(self, t):
+        if self.source is None or self.source.mode != "idle":
+            return False
+        half = 0.5 / max(self.meta["fps"], 1.0) if self.meta else 0.0
+        latest = None
+        with self._frames_lock:
+            if self._frames:
+                latest = self._frames[-1][0]
+        return latest is None or latest < t - half
+
+    # 说明: 帧到达后不再由分屏各自立即显示/重绘 —— 那会让解码快的分屏
+    # 先切画面、慢的分屏晚几十 ms 才切(割裂感)。帧只入缓存, 显示统一由
+    # 窗口的同步渲染点(display_at + 全体 repaint)执行, 所有分屏同帧切换。
+
+    # ---------- 坐标变换 ----------
+    def _virt_scale(self):
+        """分辨率归一系数: 本路视频需放大多少倍才能对齐基准分辨率。
+        基准 = 所有分屏中最高分辨率视频; 低于基准的视频 v>1。
+        所有视图坐标(缩放/中心/适配)都在'虚拟尺寸 = 原生尺寸 x v'上计算,
+        保证不同分辨率视频在分屏内显示的内容区域一致。"""
+        bw = self.vs.base_w if self.vs else 0
+        if not bw or self._disp is None:
+            return 1.0
+        h, w = self._disp[1].shape[:2]
+        return bw / max(w, 1)
+
+    def _fit_zoom(self):
+        if self._disp is None:
+            return 1.0
+        h, w = self._disp[1].shape[:2]
+        v = self._virt_scale()
+        zw = self.width() / max(w * v, 1)
+        zh = self.height() / max(h * v, 1)
+        return min(zw, zh)
+
+    def _img_center(self):
+        if self._disp is None:
+            return (0.0, 0.0)
+        h, w = self._disp[1].shape[:2]
+        v = self._virt_scale()
+        return (w * v / 2.0, h * v / 2.0)
+
+    def _draw_rect(self):
+        if self._disp is None:
+            return None
+        if self.vs.fit:
+            zoom = self._fit_zoom()
+            cx, cy = self._img_center()
+        else:
+            zoom = self.vs.zoom
+            cx, cy = self.vs.cx, self.vs.cy
+        h, w = self._disp[1].shape[:2]
+        v = self._virt_scale()
+        dw, dh = w * v * zoom, h * v * zoom
+        return (self.width() / 2.0 - cx * zoom, self.height() / 2.0 - cy * zoom,
+                dw, dh, zoom, cx, cy)
+
+    # ---------- 交互: 缩放 / 平移 / 双击 / 帧步进 ----------
+    def wheelEvent(self, ev):
+        if self._disp is None:
+            return
+        delta = ev.angleDelta().y()
+        if delta == 0:
+            return
+        rect = self._draw_rect()
+        _, _, _, _, zoom, cx, cy = rect
+        mx, my = ev.position().x(), ev.position().y()
+        ix = cx + (mx - self.width() / 2.0) / zoom
+        iy = cy + (my - self.height() / 2.0) / zoom
+        factor = WHEEL_STEP if delta > 0 else 1.0 / WHEEL_STEP
+        new_zoom = clamp(zoom * factor, 0.01, 64.0)
+        self.vs.fit = False
+        self.vs.zoom = new_zoom
+        self.vs.cx = ix - (mx - self.width() / 2.0) / new_zoom
+        self.vs.cy = iy - (my - self.height() / 2.0) / new_zoom
+        self.vs.notify()
+
+    def mousePressEvent(self, ev):
+        self._press_pos = ev.position()
+        self._press_button = ev.button()
+        self._moved = False
+        if self._disp is not None and ev.button() == Qt.LeftButton:
+            rect = self._draw_rect()
+            _, _, _, _, zoom, cx, cy = rect
+            self._pan_from = ((cx, cy), ev.position())
+
+    def mouseMoveEvent(self, ev):
+        if self._press_pos is None or self._disp is None:
+            return
+        dx = ev.position().x() - self._press_pos.x()
+        dy = ev.position().y() - self._press_pos.y()
+        if not self._moved and (dx * dx + dy * dy) > DRAG_THRESH * DRAG_THRESH:
+            self._moved = True
+        if self._moved and self._pan_from is not None and self._press_button == Qt.LeftButton:
+            (pcx, pcy), pm = self._pan_from
+            rect = self._draw_rect()
+            zoom = rect[4]
+            self.vs.fit = False
+            self.vs.zoom = zoom
+            self.vs.cx = pcx - (ev.position().x() - pm.x()) / zoom
+            self.vs.cy = pcy - (ev.position().y() - pm.y()) / zoom
+            self.vs.notify()
+
+    def mouseReleaseEvent(self, ev):
+        if self._press_pos is not None and not self._moved and self._disp is not None:
+            if ev.button() == Qt.RightButton:
+                self._step_cb(+1)
+            elif ev.button() == Qt.LeftButton:
+                self._step_cb(-1)
+        self._press_pos = None
+        self._pan_from = None
+
+    def mouseDoubleClickEvent(self, ev):
+        if self._disp is None:
+            return
+        h, w = self._disp[1].shape[:2]
+        v = self._virt_scale()
+        if self.vs.fit:
+            rect = self._draw_rect()
+            _, _, _, _, zoom, cx, cy = rect
+            mx, my = ev.position().x(), ev.position().y()
+            ix = cx + (mx - self.width() / 2.0) / zoom
+            iy = cy + (my - self.height() / 2.0) / zoom
+            self.vs.set_100(w * v, h * v, anchor=(ix, iy))
+        else:
+            self.vs.set_fit()
+
+    # ---------- 绘制 ----------
+    def ensure_pixmap(self):
+        """把当前帧 ndarray 转成设备优化的 QPixmap(按 pts 键控, 每帧只转一次)。
+
+        转一次 QPixmap 后缩放/平移期间 paint 直接 drawPixmap 源裁剪绘制,
+        零格式转换 —— 与图片对比工具同一画法(QPixmap.fromImage 是它流畅的
+        关键, 直接画 QImage 每次 paint 都要重复转换整个 4K 帧, 是卡顿根源)。
+        WipePane(隐藏分屏不触发 paint)也调用本方法构建。
+        """
+        pts, arr = self._disp
+        if self._pm is None or self._pm_pts != pts:
+            h, w = arr.shape[:2]
+            img = QImage(arr.data, w, h, arr.strides[0], QImage.Format.Format_RGB888)
+            self._pm = QPixmap.fromImage(img.copy())
+            self._pm_pts = pts
+        return self._pm
+
+    def _display_pixmap(self):
+        """返回 (QPixmap, 目标矩形)。"""
+        pm = self.ensure_pixmap()
+        return pm, self._draw_rect()
+
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(16, 16, 16))
+        if self._disp is None or self._status in ("empty", "error"):
+            p.setPen(QColor(140, 146, 156))
+            f = QFont(); f.setPointSize(10)
+            p.setFont(f)
+            if self._status == "error":
+                p.drawText(self.rect(), Qt.AlignCenter, "加载失败\n%s" % self._err[:80])
+            elif self._status == "empty":
+                p.drawText(self.rect(), Qt.AlignCenter, "未加载\n勾选左侧视频进行对比")
+            return
+        pm, rect = self._display_pixmap()
+        x, y, dw, dh, zoom, cx, cy = rect
+        # 源裁剪绘制: 只把画面可见区域缩放到分屏, 开销与源图分辨率无关(流畅关键)
+        tx0, ty0 = max(x, 0.0), max(y, 0.0)
+        tx1 = min(x + dw, float(self.width()))
+        ty1 = min(y + dh, float(self.height()))
+        if tx1 > tx0 and ty1 > ty0:
+            k = zoom * self._virt_scale()   # 每个原生像素对应的屏幕像素
+            p.setRenderHint(QPainter.SmoothPixmapTransform, k <= 4.0)
+            p.drawPixmap(QRectF(tx0, ty0, tx1 - tx0, ty1 - ty0), pm,
+                         QRectF((tx0 - x) / k, (ty0 - y) / k,
+                                (tx1 - tx0) / k, (ty1 - ty0) / k))
+        # 标题条
+        name = self.meta["name"] if self.meta else ""
+        info = ("%dx%d %.2ffps" % (self.meta["width"], self.meta["height"],
+                                   self.meta["fps"])) if self.meta else ""
+        p.fillRect(0, 0, self.width(), 24, QColor(0, 0, 0, 150))
+        p.setPen(QColor(240, 240, 240))
+        f = QFont(); f.setPointSize(9)
+        p.setFont(f)
+        p.drawText(8, 16, "%s  %s" % (name, info))
+        # 右上角: 实时播放帧率(绿色, 播放中且样本充足) / EOF 标记(避让帧率徽章)
+        fps_m = self.measured_fps()
+        fps_rect_x = self.width() - 44
+        if getattr(self.window(), "playing", False) and fps_m is not None:
+            f2 = QFont(); f2.setPointSize(8)
+            fm2 = QFontMetrics(f2)
+            ftxt = "%.1f fps" % fps_m
+            fw_ = fm2.horizontalAdvance(ftxt) + 12
+            fx = self.width() - fw_ - 6
+            p.fillRect(fx, 3, fw_, 18, QColor(0, 0, 0, 150))
+            p.setPen(QColor(120, 230, 140))
+            p.setFont(f2)
+            p.drawText(fx + 6, 16, ftxt)
+            fps_rect_x = fx - 44
+        if self._status == "eof":
+            p.setPen(QColor(210, 170, 70))
+            p.setFont(QFont())
+            p.drawText(fps_rect_x, 16, "EOF")
+        # 右下角缩放徽章: 相对本路视频原生像素的缩放比例
+        if self._disp is not None:
+            z = rect[4] * self._virt_scale()
+            f2 = QFont(); f2.setPointSize(8)
+            fm = QFontMetrics(f2)
+            txt = "%.1f%%" % (z * 100) if z < 0.995 else "%.0f%%" % (z * 100)
+            bw_ = fm.horizontalAdvance(txt) + 12
+            bx, by = self.width() - bw_ - 6, self.height() - 24
+            p.fillRect(bx, by, bw_, 19, QColor(0, 0, 0, 150))
+            p.setPen(QColor(120, 190, 255))
+            p.setFont(f2)
+            p.drawText(bx + 6, by + 14, txt)
+
+
+# ============================================================ 分割对比(2 视频)
+class WipePane(QWidget):
+    """两视频分割对比视图: 同一画面内, 分割线左侧显示 A 视频、右侧显示 B 视频,
+    分割线可左右拖拽, 对比同一内容区域的不同部分。
+
+    缩放/平移坐标与分屏模式共用 ViewState(基准分辨率虚拟坐标系),
+    两路视频按归一系数对齐, 分割线两侧显示的必然是同一内容位置;
+    解码/帧缓存仍由两个隐藏的 VideoPane 负责, 本视图只做合成绘制。
+    """
+
+    def __init__(self, pane_a, pane_b, view_state, step_cb, parent=None):
+        super().__init__(parent)
+        self.pa = pane_a
+        self.pb = pane_b
+        self.vs = view_state
+        self._step_cb = step_cb
+        self.vs.watchers.append(self)
+        self._frac = 0.5                 # 分割线位置(0~1, 相对宽度)
+        self._drag = None                # 'divider' / 'pan' / None
+        self._pan_from = None
+        self._moved = False
+        self.setMinimumSize(120, 90)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setAttribute(Qt.WA_OpaquePaintEvent)
+        self.setMouseTracking(True)
+
+    # ---- 视图几何: 与 VideoPane 相同的虚拟坐标系(基准分辨率) ----
+    def _rect(self):
+        bw = max(self.vs.base_w, 1)
+        bh = max(self.vs.base_h, 1)
+        if self.vs.fit:
+            zoom = min(self.width() / bw, self.height() / bh)
+            cx, cy = bw / 2.0, bh / 2.0
+        else:
+            zoom, cx, cy = self.vs.zoom, self.vs.cx, self.vs.cy
+        dw, dh = bw * zoom, bh * zoom
+        return (self.width() / 2.0 - cx * zoom, self.height() / 2.0 - cy * zoom,
+                dw, dh, zoom, cx, cy)
+
+    def _divider_x(self):
+        return self._frac * self.width()
+
+    def _near_divider(self, pos):
+        return abs(pos.x() - self._divider_x()) <= 12
+
+    # ---- 绘制 ----
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(16, 16, 16))
+        ok = all(pt._disp is not None and pt.ensure_pixmap() is not None
+                 for pt in (self.pa, self.pb))
+        f = QFont(); f.setPointSize(10)
+        p.setFont(f)
+        p.setPen(QColor(140, 146, 156))
+        if not ok:
+            p.drawText(self.rect(), Qt.AlignCenter,
+                       "等待两路视频出帧...\n(拖动进度条或按空格播放)")
+            return
+        x, y, dw, dh, zoom, cx, cy = self._rect()
+        dx = self._divider_x()
+        W, H = float(self.width()), float(self.height())
+        # 分割线左右两段, 各自源裁剪绘制(A 取可见区∩左半, B 取可见区∩右半)
+        for pt, x0, x1 in ((self.pa, 0.0, dx), (self.pb, dx, W)):
+            tx0, ty0 = max(x, x0), max(y, 0.0)
+            tx1, ty1 = min(x + dw, x1), min(y + dh, H)
+            if tx1 <= tx0 or ty1 <= ty0:
+                continue
+            k = zoom * pt._virt_scale()   # 该路每个原生像素对应的屏幕像素
+            p.setRenderHint(QPainter.SmoothPixmapTransform, k <= 4.0)
+            p.drawPixmap(QRectF(tx0, ty0, tx1 - tx0, ty1 - ty0), pt._pm,
+                         QRectF((tx0 - x) / k, (ty0 - y) / k,
+                                (tx1 - tx0) / k, (ty1 - ty0) / k))
+        # 分割线 + 中央拖拽手柄
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.fillRect(int(dx) - 1, 0, 3, self.height(), QColor(238, 240, 246, 235))
+        hy = H / 2.0
+        p.setPen(QColor(40, 42, 48))
+        p.setBrush(QColor(245, 246, 250, 240))
+        p.drawEllipse(QPointF(dx, hy), 13.0, 13.0)
+        p.drawLine(QPointF(dx - 3.5, hy - 5), QPointF(dx - 3.5, hy + 5))
+        p.drawLine(QPointF(dx + 3.5, hy - 5), QPointF(dx + 3.5, hy + 5))
+        p.setRenderHint(QPainter.Antialiasing, False)
+        # 标题: 左 A / 右 B(半透明黑条, 与分屏标题一致)
+        fm = QFontMetrics(f)
+        for pt, align_left in ((self.pa, True), (self.pb, False)):
+            meta = pt.meta
+            name = meta["name"] if meta else ""
+            info = ("%dx%d %.2ffps" % (meta["width"], meta["height"],
+                                       meta["fps"])) if meta else ""
+            txt = "%s  %s" % (name, info)
+            tw = fm.horizontalAdvance(txt) + 12
+            if align_left:
+                p.fillRect(0, 0, int(tw), 22, QColor(0, 0, 0, 150))
+                p.setPen(QColor(240, 240, 240))
+                p.drawText(QPointF(6, 15), txt)
+            else:
+                p.fillRect(int(W - tw), 0, int(tw), 22, QColor(0, 0, 0, 150))
+                p.setPen(QColor(240, 240, 240))
+                p.drawText(QPointF(W - tw + 6, 15), txt)
+        # 缩放徽章: 左下 A 路 / 右下 B 路(相对各自原生像素的缩放比例, 同分屏)
+        for pt, align_left in ((self.pa, True), (self.pb, False)):
+            if pt._disp is None:
+                continue
+            z = zoom * pt._virt_scale()
+            f2 = QFont(); f2.setPointSize(8)
+            fm2 = QFontMetrics(f2)
+            ztxt = "%.1f%%" % (z * 100) if z < 0.995 else "%.0f%%" % (z * 100)
+            bw2 = fm2.horizontalAdvance(ztxt) + 12
+            by = H - 24
+            bx = 6 if align_left else W - bw2 - 6
+            p.fillRect(int(bx), int(by), bw2, 19, QColor(0, 0, 0, 150))
+            p.setPen(QColor(120, 190, 255))
+            p.setFont(f2)
+            p.drawText(int(bx) + 6, int(by) + 14, ztxt)
+        # 实时播放帧率: A 在分割线左侧 / B 在右上角(都在标题条下方, 绿色)
+        if getattr(self.window(), "playing", False):
+            f2 = QFont(); f2.setPointSize(8)
+            fm2 = QFontMetrics(f2)
+            for pt, rx in ((self.pa, dx), (self.pb, W)):
+                fps_m = pt.measured_fps()
+                if fps_m is None:
+                    continue
+                ftxt = "%.1f fps" % fps_m
+                fw3 = fm2.horizontalAdvance(ftxt) + 12
+                fx = rx - fw3 - 6
+                p.fillRect(int(fx), 26, fw3, 18, QColor(0, 0, 0, 150))
+                p.setPen(QColor(120, 230, 140))
+                p.setFont(f2)
+                p.drawText(int(fx) + 6, 39, ftxt)
+
+    # ---- 交互 ----
+    def wheelEvent(self, ev):
+        delta = ev.angleDelta().y()
+        if delta == 0:
+            return
+        _, _, _, _, zoom, cx, cy = self._rect()
+        mx, my = ev.position().x(), ev.position().y()
+        ix = cx + (mx - self.width() / 2.0) / zoom
+        iy = cy + (my - self.height() / 2.0) / zoom
+        factor = WHEEL_STEP if delta > 0 else 1.0 / WHEEL_STEP
+        new_zoom = clamp(zoom * factor, 0.01, 64.0)
+        self.vs.fit = False
+        self.vs.zoom = new_zoom
+        self.vs.cx = ix - (mx - self.width() / 2.0) / new_zoom
+        self.vs.cy = iy - (my - self.height() / 2.0) / new_zoom
+        self.vs.notify()
+
+    def mousePressEvent(self, ev):
+        self._moved = False
+        if ev.button() == Qt.LeftButton:
+            if self._near_divider(ev.position()):
+                self._drag = "divider"
+            else:
+                self._drag = "pan"
+                r = self._rect()
+                self._pan_from = ((r[5], r[6]), QPointF(ev.position()))
+        else:
+            self._drag = None
+
+    def mouseMoveEvent(self, ev):
+        if self._drag == "divider":
+            self._frac = clamp(ev.position().x() / max(self.width(), 1), 0.02, 0.98)
+            self._moved = True
+            self.update()
+            return
+        if self._drag == "pan" and self._pan_from is not None:
+            (pcx, pcy), pm = self._pan_from
+            dx_ = ev.position().x() - pm.x()
+            dy_ = ev.position().y() - pm.y()
+            if not self._moved and dx_ * dx_ + dy_ * dy_ > DRAG_THRESH * DRAG_THRESH:
+                self._moved = True
+            if self._moved:
+                zoom = self._rect()[4]
+                self.vs.fit = False
+                self.vs.zoom = zoom
+                self.vs.cx = pcx - dx_ / zoom
+                self.vs.cy = pcy - dy_ / zoom
+                self.vs.notify()
+            return
+        # 悬停: 分割线附近变左右分割光标
+        self.setCursor(Qt.SplitHCursor if self._near_divider(ev.position())
+                       else Qt.ArrowCursor)
+
+    def mouseReleaseEvent(self, ev):
+        # 单击(非拖动、非分割线)沿用分屏习惯: 右键=帧进, 左键=帧退
+        if not self._moved and self._drag != "divider":
+            if ev.button() == Qt.RightButton:
+                self._step_cb(+1)
+            elif ev.button() == Qt.LeftButton:
+                self._step_cb(-1)
+        self._drag = None
+        self._pan_from = None
+
+    def mouseDoubleClickEvent(self, ev):
+        if self.vs.fit:
+            _, _, _, _, zoom, cx, cy = self._rect()
+            mx, my = ev.position().x(), ev.position().y()
+            ix = cx + (mx - self.width() / 2.0) / zoom
+            iy = cy + (my - self.height() / 2.0) / zoom
+            self.vs.set_100(self.vs.base_w, self.vs.base_h, anchor=(ix, iy))
+        else:
+            self.vs.set_fit()
+
+    def leaveEvent(self, ev):
+        self.setCursor(Qt.ArrowCursor)
+
+
+# ============================================================ 主窗口
+class CompareWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(APP_NAME)
+        self.setWindowIcon(app_icon())   # 标题栏/任务栏窗口图标
+        # 窗口尺寸自适应屏幕: 默认 1500x900, 但不超过屏幕可用区域的 92%
+        # (高 DPI 缩放/小屏下 900 逻辑高度会把下边缘顶出屏幕外)
+        scr = QApplication.primaryScreen()
+        if scr is not None:
+            ag = scr.availableGeometry()
+            self.resize(min(1500, int(ag.width() * 0.92)),
+                        min(900, int(ag.height() * 0.92)))
+        else:
+            self.resize(1500, 900)
+        self.setAcceptDrops(True)   # 支持拖放视频文件/文件夹到窗口添加
+
+        self.vs = ViewState()
+        self.videos = []                 # [VideoListItemWidget] 列表顺序 = 分屏顺序
+        self.panes = []
+        self.metas = []
+        self._split_mode = False         # 分割对比模式(仅 2 个视频)
+        self._wipe_pane = None
+        # 持久化设置(QSettings, Windows 下存注册表): 记住上次打开视频的目录
+        self._settings = QSettings("ArcVideoTools", "VideoCompareTool")
+        self._last_dir = self._settings.value("last_dir", "", str) or ""
+        self.duration = 0.0
+        self.playing = False
+        self._clock_t = 0.0
+        self._elapsed = QElapsedTimer()
+        self._t0 = 0.0
+        self._last_tick_ms = None
+        self._fs_mode = False
+        self._fs_prev_left = None
+
+        splitter = QSplitter(Qt.Horizontal)
+        self.setCentralWidget(splitter)
+
+        # ---- 左栏 ----
+        left = QFrame()
+        left.setObjectName('leftPanel')
+        lv = QVBoxLayout(left)
+        lv.setContentsMargins(8, 8, 8, 8)
+        lv.setSpacing(6)
+        lab = QLabel('视频 (勾选 = 显示分屏, 拖动可排序, 最多 6 个):')
+        lab.setObjectName('sectionLabel')
+        lv.addWidget(lab)
+        self.video_list = VideoList(self)
+        self.video_list.setObjectName('videoList')
+        self.video_list.setToolTip('拖动视频可调整分屏顺序')
+        lv.addWidget(self.video_list, 1)
+        grid = QGridLayout()
+        grid.setSpacing(4)
+        b_add = QPushButton('添加视频...')
+        b_add.clicked.connect(self.add_files)
+        grid.addWidget(b_add, 0, 0)
+        b_clear = QPushButton('清空')
+        b_clear.clicked.connect(self.clear_videos)
+        grid.addWidget(b_clear, 0, 1)
+        lv.addLayout(grid)
+        self.left_panel = left
+        splitter.addWidget(left)
+
+        # ---- 右侧 ----
+        right = QWidget()
+        rv = QVBoxLayout(right)
+        rv.setContentsMargins(0, 0, 0, 0)
+        rv.setSpacing(0)
+        self.rv = rv
+
+        tool = QHBoxLayout()
+        tool.setContentsMargins(10, 8, 10, 8)
+        tool.setSpacing(6)
+        self.btn_toggle_left = QPushButton('⟨')
+        self.btn_toggle_left.setFixedWidth(32)
+        self.btn_toggle_left.setToolTip('隐藏/显示左侧视频列表')
+        self.btn_toggle_left.clicked.connect(self.toggle_left_panel)
+        tool.addWidget(self.btn_toggle_left)
+        self.btn_play = QPushButton('▶ 播放')
+        self.btn_play.setObjectName('btnPlay')
+        self.btn_play.setToolTip('播放/暂停 (空格)')
+        self.btn_play.clicked.connect(self.toggle_play)
+        tool.addWidget(self.btn_play)
+        b_prev = QPushButton('⏮ 帧')
+        b_prev.setToolTip('后退一帧 (← 或分屏左键单击)')
+        b_prev.clicked.connect(lambda: self.step(-1))
+        tool.addWidget(b_prev)
+        b_next = QPushButton('帧 ⏭')
+        b_next.setToolTip('前进一帧 (→ 或分屏右键单击)')
+        b_next.clicked.connect(lambda: self.step(+1))
+        tool.addWidget(b_next)
+        self.slider = QSlider(Qt.Horizontal)
+        self.slider.setRange(0, 0)
+        self.slider.setToolTip('拖动: 所有视频跳到对应时间点')
+        self.slider.sliderPressed.connect(self._on_slider_press)
+        self.slider.sliderReleased.connect(self._on_slider_release)
+        self.slider.valueChanged.connect(self._on_slider_moved)
+        tool.addWidget(self.slider, 1)
+        self.time_label = QLabel('00:00.000 / 00:00.000')
+        self.time_label.setObjectName('timeLabel')
+        tool.addWidget(self.time_label)
+        b_fit = QPushButton('适配 (F)')
+        b_fit.setToolTip('整帧居中显示 (快捷键 F)\n双击分屏同样可在 适配/100% 间切换')
+        b_fit.clicked.connect(self.vs.set_fit)
+        tool.addWidget(b_fit)
+        b_100 = QPushButton('100% (1)')
+        b_100.setToolTip('1:1 像素显示 (快捷键 1)')
+        b_100.clicked.connect(self.apply_100)
+        tool.addWidget(b_100)
+        self.btn_split = QPushButton('⇔ AB 对比')
+        self.btn_split.setCheckable(True)
+        # 仅恰好勾选 2 个视频时显示(其他时候隐藏), rebuild_panes 维护
+        self.btn_split.setVisible(False)
+        self.btn_split.setToolTip('AB 对比 (单屏): 恰好勾选 2 个视频时可用,\n'
+                                  '两个视频合为一屏, 中间分割线可左右拖拽,\n'
+                                  '左半显示 A、右半显示 B, 滚轮/拖拽/双击同分屏')
+        self.btn_split.clicked.connect(self._toggle_split_mode)
+        tool.addWidget(self.btn_split)
+        self.btn_fs = QPushButton('⛶')
+        self.btn_fs.setObjectName('btnFs')
+        self.btn_fs.setToolTip('全屏对比模式: 只保留分屏 (F11 进入, F11 或 Esc 退出)')
+        self.btn_fs.clicked.connect(self.toggle_fullscreen_mode)
+        tool.addWidget(self.btn_fs)
+        b_help = QPushButton()
+        b_help.setIcon(self.style().standardIcon(QStyle.SP_MessageBoxQuestion))
+        b_help.setFixedSize(30, 26)
+        b_help.setIconSize(QSize(16, 16))
+        b_help.setToolTip('使用帮助: 功能项与快捷键 (F1)')
+        b_help.setCursor(Qt.PointingHandCursor)
+        b_help.clicked.connect(lambda: show_help_dialog(self))
+        tool.addWidget(b_help)
+        tool_widget = QFrame()
+        tool_widget.setObjectName('toolBar')
+        tool_widget.setLayout(tool)
+        rv.addWidget(tool_widget)
+        self.tool_bar_widget = tool_widget
+
+        # 全屏模式下的悬浮退出按钮(窗口右上角, 只在全屏时可见)
+        self.btn_fs_exit = QPushButton('⛶ 退出全屏 (F11 / Esc)', self)
+        self.btn_fs_exit.setToolTip('退出全屏对比模式')
+        self.btn_fs_exit.setCursor(Qt.PointingHandCursor)
+        self.btn_fs_exit.setStyleSheet(
+            'QPushButton { background: rgba(255,255,255,220); color: #1f2937;'
+            ' border: 1px solid rgba(0,0,0,40); border-radius: 14px;'
+            ' padding: 5px 14px; font-size: 12px; }'
+            'QPushButton:hover { background: #ffffff; }')
+        self.btn_fs_exit.setVisible(False)
+        self.btn_fs_exit.clicked.connect(self.toggle_fullscreen_mode)
+
+        self.pane_host = QWidget()
+        self.pane_host.setAutoFillBackground(True)
+        pal = self.pane_host.palette()
+        pal.setColor(QPalette.Window, QColor(45, 45, 48))
+        self.pane_host.setPalette(pal)
+        self.pane_layout = QGridLayout(self.pane_host)
+        self.pane_layout.setContentsMargins(0, 0, 0, 0)
+        self.pane_layout.setSpacing(2)
+        rv.addWidget(self.pane_host, 1)
+        splitter.addWidget(right)
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([280, 1220])
+        self.splitter = splitter
+
+        # 拖动进度条预览防抖
+        self._seek_timer = QTimer(self)
+        self._seek_timer.setSingleShot(True)
+        self._seek_timer.setInterval(80)
+        self._seek_timer.timeout.connect(self._seek_preview)
+        self._slider_dragging = False
+
+        # 帧栅栏(seek 同步渲染): seek 后等所有路出帧, 再统一绘制,
+        # 避免各分屏因解码快慢不同先后切换画面(割裂感)。
+        # 超时兜底: 个别路长时间无帧时也强制刷新(保持旧画面不卡死 UI)。
+        self._barrier_pending = None      # None=未激活; set(pane idx)=等待中
+        self._barrier_gen = None          # 当前栅栏对应的 seek 代数
+        self._seek_gen = 0                # seek 请求代数计数(防旧通知错配)
+        self._step_targets = {}           # 各路最近一次步进/seek 的目标 pts
+        self._barrier_timer = QTimer(self)
+        self._barrier_timer.setSingleShot(True)
+        self._barrier_timer.setInterval(600)
+        self._barrier_timer.timeout.connect(
+            lambda: self._flush_display(keep_pending=True))
+
+        # 播放时钟
+        self._tick = QTimer(self)
+        self._tick.setInterval(15)
+        self._tick.timeout.connect(self._on_tick)
+
+        # 快捷键 (与图片对比工具相同写法: 位置参数 connect)
+        QShortcut(QKeySequence(Qt.Key_Space), self, self.toggle_play)
+        QShortcut(QKeySequence(Qt.Key_Left), self, lambda: self.step(-1))
+        QShortcut(QKeySequence(Qt.Key_Right), self, lambda: self.step(+1))
+        QShortcut(QKeySequence(Qt.Key_F11), self, self.toggle_fullscreen_mode)
+        QShortcut(QKeySequence(Qt.Key_Escape), self, self._escape_pressed)
+        QShortcut(QKeySequence(Qt.Key_F), self, self.vs.set_fit)
+        QShortcut(QKeySequence(Qt.Key_1), self, self.apply_100)
+        QShortcut(QKeySequence(Qt.Key_F1), self, lambda: show_help_dialog(self))
+
+        self.vs.on_change = None   # 缩放比例由各分屏/分割视图右下角徽章自绘
+        self.statusBar().showMessage('添加视频并勾选后开始对比')
+
+    # ---------------- 左栏列表 ----------------
+    def add_files(self):
+        # 从上次使用的目录开始(会话内接着上次, 跨启动由 QSettings 持久化)
+        start = getattr(self, "_last_dir", "") or os.path.expanduser("~")
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "选择视频文件(可多选, 列表会累积不同目录的视频)", start,
+            "视频文件 (*.mp4 *.mov *.avi *.mkv *.ts *.m2ts *.flv *.webm *.wmv);;所有文件 (*)")
+        if not paths:
+            return
+        self._remember_dir(os.path.dirname(paths[0]))
+        self.add_paths(paths)
+
+    def _remember_dir(self, d):
+        """记住目录并持久化(下次启动直接定位到该目录)。"""
+        self._last_dir = d
+        self._settings.setValue("last_dir", d)
+
+    # ---------------- 拖放视频文件 ----------------
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        paths = []
+        for u in e.mimeData().urls():
+            if u.isLocalFile():
+                paths.append(os.path.normpath(u.toLocalFile()))
+        if paths:
+            files = [p for p in paths if os.path.isfile(p)]
+            dirs = [p for p in paths if os.path.isdir(p)]
+            for d in dirs:
+                for root, _dirs, names in os.walk(d):
+                    files.extend(os.path.join(root, n) for n in names)
+            exts = {'.mp4', '.mov', '.avi', '.mkv', '.ts', '.m2ts', '.flv',
+                    '.webm', '.wmv'}
+            vids = [p for p in files if os.path.splitext(p)[1].lower() in exts]
+            if vids:
+                # 拖放的目录也记住(下次打开对话框从那里开始)
+                src = os.path.dirname(vids[0])
+                if src:
+                    self._remember_dir(src)
+                self.add_paths(vids)
+        e.acceptProposedAction()
+
+    def add_paths(self, paths, rebuild=True):
+        added = 0
+        for p in paths:
+            if len(self.videos) >= 24:
+                break
+            try:
+                open_video_meta(p)   # 预检: 不是视频就不入列表
+            except Exception as e:
+                self.statusBar().showMessage('无法打开 %s: %s' % (Path(p).name, e), 5000)
+                continue
+            item = QListWidgetItem()
+            item.setData(Qt.UserRole, str(p))
+            w = VideoListItemWidget(p, checked=False)
+            w.removeClicked.connect(self._remove_video_item)
+            w.checkbox.toggled.connect(lambda _c, it=item: self.on_video_checked(it))
+            self.videos.append(w)
+            self.video_list.addItem(item)
+            self.video_list.setItemWidget(item, w)
+            added += 1
+        if added:
+            # 添加视频后默认勾选前两个, 直接进入双视频对比播放
+            if len(self.checked_widgets()) < 2:
+                self._batch_loading = True
+                for w in self.videos[:2]:
+                    w.checkbox.setChecked(True)
+                self._batch_loading = False
+        if added and rebuild:
+            self.rebuild_panes()
+
+    def _remove_video_item(self, w):
+        if w in self.videos:
+            row = self.videos.index(w)
+            self.videos.remove(w)
+            self.video_list.takeItem(row)
+            w.deleteLater()
+            self.rebuild_panes()
+
+    def clear_videos(self):
+        self.pause()
+        for p in self.panes:
+            p.clear_source()
+        for w in self.videos:
+            w.deleteLater()
+        self.videos = []
+        self.video_list.clear()
+        self.metas = []
+        self.duration = 0.0
+        self._clock_t = 0.0
+        self.slider.setRange(0, 0)
+        self._update_time_label()
+        self.rebuild_panes()
+        self.statusBar().showMessage('已清空')
+
+    def checked_widgets(self):
+        return [w for w in self.videos if w.checkbox.isChecked()]
+
+    def on_video_checked(self, item):
+        if getattr(self, '_batch_loading', False):
+            return
+        n = len(self.checked_widgets())
+        if n > MAX_PANES:
+            self.statusBar().showMessage(
+                '勾选了 %d 个视频, 只显示前 %d 个分屏' % (n, MAX_PANES), 5000)
+        self.rebuild_panes()
+
+    def rebuild_video_list(self):
+        """拖动排序后重建列表 UI (保持勾选状态)。"""
+        self.video_list.blockSignals(True)
+        self.video_list.clear()
+        for w in self.videos:
+            item = QListWidgetItem()
+            item.setData(Qt.UserRole, w.path)
+            self.video_list.addItem(item)
+            self.video_list.setItemWidget(item, w)
+        self.video_list.blockSignals(False)
+
+    # ---------------- 分屏重建 ----------------
+    def rebuild_panes(self):
+        self.pause()
+        self._wipe_pane = None           # 旧分割视图随布局清理一并销毁
+        for p in self.panes:
+            p.clear_source()
+            self.pane_layout.removeWidget(p)
+            p.deleteLater()
+        self.panes.clear()
+        self.metas = []
+        while self.pane_layout.count():
+            it = self.pane_layout.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+        for c in range(self.pane_layout.columnCount()):
+            self.pane_layout.setColumnStretch(c, 0)
+        for r in range(self.pane_layout.rowCount()):
+            self.pane_layout.setRowStretch(r, 0)
+
+        ws = self.checked_widgets()[:MAX_PANES]
+        n = len(ws)
+        # 分割对比仅支持恰好 2 个视频; 条件不满足自动退回分屏模式
+        if self._split_mode and n != 2:
+            self._split_mode = False
+        split = self._split_mode and n == 2
+        if self.btn_split is not None:
+            # 仅恰好 2 个视频时显示 AB 对比按钮, 其他时候隐藏
+            self.btn_split.setVisible(n == 2)
+            self.btn_split.setEnabled(n == 2)
+            self.btn_split.setChecked(split)
+        # 重建分屏: 旧 watcher 已销毁, 清空后由新 pane 在 __init__ 重新注册
+        self.vs.watchers.clear()
+        dur_new = 0.0
+        ok_metas = []
+        for w in ws:
+            try:
+                meta = open_video_meta(w.path)
+            except Exception:
+                meta = None
+            ok_metas.append(meta)
+            if meta and meta["duration"]:
+                dur_new = max(dur_new, meta["duration"])
+        self.duration = dur_new
+        if self.duration > 0:
+            self._clock_t = clamp(self._clock_t, 0.0, self.duration)
+        # 分辨率归一基准: 像素数最高的一路。其他视频按宽度比例放大到同基准,
+        # 所有分屏的视图坐标(缩放/中心/适配/100%)统一在基准坐标系上。
+        ok_all = [m for m in ok_metas if m]
+        if ok_all:
+            bm = max(ok_all, key=lambda m: m["width"] * m["height"])
+            if (self.vs.base_w, self.vs.base_h) != (bm["width"], bm["height"]):
+                self.vs.base_w, self.vs.base_h = bm["width"], bm["height"]
+        self.slider.blockSignals(True)
+        self.slider.setRange(0, int(self.duration * 1000))
+        self.slider.setValue(int(self._clock_t * 1000))
+        self.slider.blockSignals(False)
+
+        if n:
+            if split:
+                cols = rows = 1          # 分割模式: 单个合成视图占满
+            else:
+                cols = max(1, math.ceil(math.sqrt(n)))
+                rows = math.ceil(n / cols)
+            for i in range(n):
+                pane = VideoPane(i, self.vs, self.step, self.pane_host)
+                self.panes.append(pane)
+                meta = ok_metas[i]
+                self.metas.append(meta)
+                if meta is None:
+                    pane._status = "error"
+                    pane._err = "无法打开视频"
+                    pane.update()
+                    continue
+                src = VideoSource(i, meta, pane._frames, pane._frames_lock)
+                src.frameReady.connect(self._on_frame_ready)
+                src.statusChanged.connect(self._on_source_status)
+                pane.set_source(src, meta)
+                r, c = divmod(i, cols)
+                if split:
+                    # 分割模式: 分屏隐藏不显示, 只负责解码与帧缓存
+                    pane.hide()
+                else:
+                    self.pane_layout.addWidget(pane, r, c)
+            if split:
+                self._wipe_pane = WipePane(self.panes[0], self.panes[1],
+                                           self.vs, self.step, self.pane_host)
+                self.pane_layout.addWidget(self._wipe_pane, 0, 0)
+            for c in range(cols):
+                self.pane_layout.setColumnStretch(c, 1)
+            for r in range(rows):
+                self.pane_layout.setRowStretch(r, 1)
+            self.seek_all(self._clock_t)
+        else:
+            self.metas = []
+        self._update_time_label()
+        self.vs.set_fit()
+
+    def _toggle_split_mode(self):
+        if len(self.checked_widgets()) != 2:
+            self.statusBar().showMessage('AB 对比需要恰好勾选 2 个视频', 4000)
+            self.btn_split.setChecked(self._split_mode)
+            return
+        self._split_mode = not self._split_mode
+        self.btn_split.setChecked(self._split_mode)
+        self.rebuild_panes()
+
+    # ---------------- 播放控制 ----------------
+    def _active_panes(self):
+        return [(p, m) for p, m in zip(self.panes, self.metas)
+                if m is not None and p.source is not None]
+
+    def master_fps(self):
+        for m in self.metas:
+            if m:
+                return m["fps"]
+        return 30.0
+
+    def _on_frame_ready(self, idx, pts, gen=None):
+        # 帧只入缓存, 不在此处单独绘制(否则解码快的分屏先切画面)。
+        # seek 栅栏激活时: 等所有路都到齐后由 _flush_display 统一渲染;
+        # 播放中: 由 _on_tick 的统一渲染点显示, 严格跟主时钟节奏。
+        # gen 匹配: 快速连续 seek 时, 旧 seek 迟到的完成通知不算数,
+        # 否则会错误满足新栅栏、提前刷新出旧帧。
+        if self._barrier_pending is not None and idx in self._barrier_pending:
+            if gen is None or gen == self._barrier_gen:
+                self._barrier_pending.discard(idx)
+                if not self._barrier_pending:
+                    self._flush_display()
+
+    def _on_source_status(self, idx, status):
+        if 0 <= idx < len(self.panes):
+            pane = self.panes[idx]
+            if status.startswith("error"):
+                pane._status = "error"
+                pane._err = status[6:]
+            elif status == "eof":
+                if pane._status == "ready":
+                    pane._status = "eof"
+            pane.update()
+        # 出错/EOF 的路不会再发 frameReady, 从栅栏中移除以免白等
+        if self._barrier_pending is not None and idx in self._barrier_pending:
+            self._barrier_pending.discard(idx)
+            if not self._barrier_pending:
+                self._flush_display()
+
+    def _flush_display(self, keep_pending=False):
+        """同步渲染点: 所有分屏在同一事件轮次内更新数据并一起重绘。
+
+        seek(帧进/帧退/拖进度条)后各路解码先后完成, 只有全部到齐
+        (或超时兜底)才在这里统一取帧 + repaint —— 所有分屏画面
+        同帧切换, 消除"前几个分屏先到、后面分屏晚几十 ms"的割裂感。
+
+        keep_pending=True(超时兜底): 先显示已有帧防卡死, 但不清栅栏 ——
+        迟到的路解码到齐后仍会触发一次刷新, 最终所有分屏停在最新帧。
+        (连点帧进时若中途超时, 这是保证最后一帧不被吞掉的关键。)
+        """
+        if not keep_pending:
+            self._barrier_pending = None
+            self._barrier_timer.stop()
+        for p, m in self._active_panes():
+            p.display_at(self._clock_t)
+        self._repaint_all()
+
+    def _repaint_all(self):
+        """同一事件轮次内同步重绘所有分屏(repaint 立即执行, 不经事件队列)。"""
+        for p, m in self._active_panes():
+            p.repaint()
+        if self._wipe_pane is not None:
+            self._wipe_pane.repaint()
+
+    def toggle_play(self):
+        if self.playing:
+            self.pause()
+        else:
+            self.play()
+
+    def play(self):
+        if self.playing or not self._active_panes():
+            return
+        if self.duration > 0 and self._clock_t >= self.duration - 1e-3:
+            self._clock_t = 0.0
+        self.playing = True
+        self.btn_play.setText('⏸ 暂停')
+        self._t0 = self._clock_t
+        self._elapsed.restart()
+        self._last_tick_ms = None
+        for p, m in self._active_panes():
+            p._status = "ready"
+            p._play_t0 = self._clock_t   # 追帧过滤: 起步前旧帧不显示
+            p.source.request_play(self._clock_t)
+        self._tick.start()
+
+    def pause(self):
+        if not self.playing:
+            return
+        self.playing = False
+        self.btn_play.setText('▶ 播放')
+        self._tick.stop()
+        for p, m in self._active_panes():
+            p._play_t0 = None
+            p.source.mode = "idle"
+
+    def seek_all(self, t):
+        """所有视频 seek 到时间 t(暂停状态下)。
+
+        帧栅栏: 各路 seek 完成后只入缓存, 等全部到齐(或 600ms 超时兜底)
+        才统一渲染。seek 期间保留旧画面(不清屏), 所有分屏画面同帧切换。
+        """
+        self.pause()
+        t = clamp(float(t), 0.0, self.duration if self.duration else float(t))
+        actives = self._active_panes()
+        targets = {}
+        for p, m in actives:
+            tt = t
+            if m["duration"]:
+                tt = min(tt, max(m["duration"] - 1e-3, 0.0))
+            targets[p.idx] = tt
+        self._seek_to(targets)
+
+    def _seek_to(self, targets):
+        """按各路目标时间 seek + 帧栅栏(全部到齐才统一渲染)。
+
+        targets: {pane_idx: 该路 seek 目标时间}。统一 seek(拖进度条)
+        各路目标相同; 帧步进时各路基于自身显示帧计算目标(见 step),
+        抵消各路帧时间网格的微偏移, 保证每路都恰好前进/后退一帧。
+        """
+        actives = [p for p, m in self._active_panes() if p.idx in targets]
+        if not actives:
+            return
+        self._clock_t = max(targets[p.idx] for p in actives)
+        self._seek_gen += 1
+        gen = self._seek_gen
+        self._barrier_gen = gen
+        self._barrier_pending = {p.idx for p in actives}
+        self._barrier_timer.start()
+        for p in actives:
+            p._status = "ready"
+            p.source.request_seek(targets[p.idx], gen)
+        self._step_targets = dict(targets)   # 步进基准: 最近请求的目标帧
+        self._update_time_label()
+
+    def step(self, direction):
+        """帧步进: 各路从自己的当前基准帧出发前进/后退一帧。
+
+        多路视频的帧时间网格有微偏移(起播时间/封装不同), 若按统一时钟
+        步进, 有的路恰好落在"无新帧"区间 -> 右键帧进时部分分屏不动。
+        以各路自身基准 +1/-1 帧, 每路必然命中相邻帧。
+        基准选择: 该路 seek 请求尚在解码中(栅栏激活)时用最近请求的
+        目标帧, 否则用当前显示帧 —— 连续快速点击时每次都从上一次
+        请求的位置继续 +1, 不会重复落在同一帧上。
+        """
+        actives = self._active_panes()
+        if not actives:
+            return
+        self.pause()
+        targets = {}
+        for p, m in actives:
+            fps = max(m["fps"], 1.0)
+            disp = p.displayed_pts()
+            if self._barrier_pending is not None and p.idx in self._barrier_pending:
+                base = self._step_targets.get(p.idx, disp if disp is not None else self._clock_t)
+            else:
+                base = disp if disp is not None else self._clock_t
+            if direction > 0:
+                # 越过下一帧网格点(下一帧 pts 最小可偏 -半帧, 故加整帧间隔)
+                tt = base + 1.0 / fps + 1e-4
+            else:
+                # 回退一帧: 半帧间隔以内必落在前一帧, 且排除当前帧
+                tt = base - 0.5 / fps - 1e-6
+            if m["duration"]:
+                tt = clamp(tt, 0.0, max(m["duration"] - 1e-3, 0.0))
+            targets[p.idx] = tt
+        self._seek_to(targets)
+
+    def _on_tick(self):
+        # ---- 同步优先于实时: 时钟步进推进 ----
+        # 每 tick 最多前进一个 tick 间隔(约等于实时), 且不超过最慢一路的
+        # 解码进度 + 半帧。解码跟不上时整体慢放, 绝不快进追赶。
+        now = self._elapsed.elapsed()
+        if self._last_tick_ms is None:
+            dt = 0.0
+        else:
+            dt = (now - self._last_tick_ms) / 1000.0
+            dt = clamp(dt, 0.0, 0.1)   # 系统挂起/卡顿后的时间尖峰防护
+        self._last_tick_ms = now
+        fps = self.master_fps()
+        half = 0.5 / max(fps, 1.0)
+        slowest = None
+        for p, m in self._active_panes():
+            if p._status == "eof" or p.source.mode == "eof":
+                continue  # 已播完的路不阻塞时钟
+            dp = p.source.decoded_pts()
+            if dp is None:
+                dp = self._clock_t
+            slowest = dp if slowest is None else min(slowest, dp)
+        t = self._clock_t + dt
+        if slowest is not None:
+            t = min(t, slowest + half)
+        if self.duration > 0:
+            t = min(t, self.duration)
+        t = max(t, self._clock_t)   # 时钟单调不回退
+        self._clock_t = t
+        changed = False
+        for p, m in self._active_panes():
+            if p.display_at(t):
+                changed = True
+            if p.needs_frame(t) and p.source.mode == "idle" and p._status != "eof":
+                p.source.request_seek(t)
+        if changed:
+            # 同一 tick 内统一重绘: 所有分屏画面同帧切换(即使某路本 tick
+            # 无新帧, 也与其他路一起重绘旧帧, 保持节奏一致)
+            self._repaint_all()
+        self.slider.blockSignals(True)
+        self.slider.setValue(int(t * 1000))
+        self.slider.blockSignals(False)
+        self._update_time_label()
+        if self.duration > 0 and t >= self.duration:
+            self.pause()
+
+    def _update_time_label(self):
+        def fmt(s):
+            if s is None:
+                s = 0.0
+            m = int(s // 60)
+            return "%02d:%06.3f" % (m, s - m * 60)
+        self.time_label.setText("%s / %s" % (fmt(self._clock_t), fmt(self.duration)))
+
+    def apply_100(self):
+        for p, m in self._active_panes():
+            if p._disp is not None:
+                h, w = p._disp[1].shape[:2]
+                v = p._virt_scale()
+                self.vs.set_100(w * v, h * v)
+                return
+
+    # ---------------- 进度条 ----------------
+    def _on_slider_press(self):
+        self._slider_dragging = True
+        self.pause()
+
+    def _on_slider_moved(self, v):
+        if self._slider_dragging:
+            self._seek_timer.start()
+
+    def _seek_preview(self):
+        if self._slider_dragging:
+            self.seek_all(self.slider.value() / 1000.0)
+
+    def _on_slider_release(self):
+        self._slider_dragging = False
+        self._seek_timer.stop()
+        self.seek_all(self.slider.value() / 1000.0)
+
+    # ---------------- 全屏 ----------------
+    def _escape_pressed(self):
+        if self._fs_mode:
+            self.toggle_fullscreen_mode()
+
+    def toggle_fullscreen_mode(self):
+        if not self._fs_mode:
+            self._fs_prev_left = self.left_panel.isVisible()
+            self.left_panel.setVisible(False)
+            self.tool_bar_widget.setVisible(False)
+            self.statusBar().setVisible(False)
+            self.showFullScreen()
+            self.btn_fs.setText('⛶')
+            self.btn_fs_exit.adjustSize()
+            self.btn_fs_exit.move(self.width() - self.btn_fs_exit.width() - 12, 12)
+            self.btn_fs_exit.setVisible(True)
+            self.btn_fs_exit.raise_()
+            self._fs_mode = True
+        else:
+            self._exit_fullscreen_mode()
+
+    def _exit_fullscreen_mode(self):
+        self.showNormal()
+        self.tool_bar_widget.setVisible(True)
+        self.statusBar().setVisible(True)
+        if self._fs_prev_left is not None:
+            self.left_panel.setVisible(self._fs_prev_left)
+        self.btn_fs.setText('⛶')
+        self.btn_fs_exit.setVisible(False)
+        self._fs_mode = False
+
+    def toggle_left_panel(self):
+        vis = self.left_panel.isVisible()
+        self.left_panel.setVisible(not vis)
+        self.btn_toggle_left.setText('⟩' if vis else '⟨')
+
+    def closeEvent(self, e):
+        for p in self.panes:
+            p.clear_source()
+        super().closeEvent(e)
+
+
+MODERN_QSS = '''
+* { font-size: 13px; }
+QMainWindow { background: #f5f6f8; }
+
+QPushButton {
+    background: #ffffff; color: #2b3440;
+    border: 1px solid #d4dae2; border-radius: 6px;
+    padding: 6px 14px;
+}
+QPushButton:hover  { border-color: #2d6ca3; color: #1b4b7a; background: #f4f8fc; }
+QPushButton:pressed { background: #e4eef8; }
+QPushButton:disabled { color: #a5aeb9; border-color: #e2e6ec; background: #f5f6f8; }
+QPushButton:focus { outline: none; }
+
+QPushButton#btnPlay {
+    background: #eef4fb; color: #1b4b7a; border-color: #bcd0e4; font-weight: 600;
+}
+QPushButton#btnPlay:hover { background: #e0edf9; }
+QPushButton#btnFs {
+    background: #eef4fb; color: #1b4b7a; border-color: #bcd0e4;
+}
+QPushButton#btnFs:hover { background: #e0edf9; }
+
+QListWidget {
+    background: #ffffff; border: 1px solid #e2e6ec; border-radius: 8px;
+    padding: 4px; outline: 0;
+}
+QListWidget::item { padding: 0px 2px; margin: 0px; }
+QListWidget::item:hover { background: #f0f4f9; }
+QListWidget::item:selected { background: #e1eefc; color: #1b4b7a; }
+
+QCheckBox { color: #1f2733; spacing: 6px; background: transparent; }
+QCheckBox::indicator { width: 15px; height: 15px; }
+
+QFrame#leftPanel { background: #f5f6f8; border: none; border-right: 1px solid #e4e8ee; }
+QFrame#toolBar { background: #ffffff; border: none; border-bottom: 1px solid #e4e8ee; }
+QLabel#sectionLabel { color: #8a94a2; font-size: 12px; font-weight: 600; padding: 2px; }
+QLabel#timeLabel { color: #2b3440; font-family: Consolas, monospace; font-size: 12px; }
+QLabel#zoomChip {
+    background: #eef4fb; color: #1b4b7a; border: none;
+    border-radius: 11px; padding: 4px 12px; font-weight: 600;
+}
+
+QSlider::groove:horizontal { height: 6px; background: #e2e7ee; border-radius: 3px; }
+QSlider::handle:horizontal { width: 14px; margin: -5px 0; background: #2563eb; border-radius: 7px; }
+QSlider::handle:horizontal:hover { background: #1d4ed8; }
+QSlider::sub-page:horizontal { background: #93b8e8; border-radius: 3px; }
+
+QStatusBar { background: #f5f6f8; color: #6b7684; border-top: 1px solid #e4e8ee; }
+QStatusBar::item { border: none; }
+
+QSplitter::handle { background: #f5f6f8; }
+QSplitter::handle:hover { background: #cfe0f2; }
+
+QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
+QScrollBar::handle:vertical { background: #c9d2dd; border-radius: 4px; min-height: 30px; }
+QScrollBar::handle:vertical:hover { background: #a8b6c6; }
+QScrollBar:horizontal { background: transparent; height: 10px; margin: 2px; }
+QScrollBar::handle:horizontal { background: #c9d2dd; border-radius: 4px; min-width: 30px; }
+QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
+QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
+
+QToolTip {
+    background: #2b3440; color: #ffffff; border: none;
+    padding: 6px 9px; border-radius: 4px; font-size: 12px;
+}
+'''
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setWindowIcon(app_icon())   # 应用级图标(窗口未单独设置时兜底)
+    app.setStyleSheet(MODERN_QSS)
+    win = CompareWindow()
+    win.show()
+    args = [a for a in sys.argv[1:] if os.path.isfile(a)]
+    if args:
+        win.add_paths(args[:24], rebuild=False)
+        win._batch_loading = True
+        for w in win.videos[:2]:
+            w.checkbox.setChecked(True)
+        win._batch_loading = False
+        win.rebuild_panes()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
