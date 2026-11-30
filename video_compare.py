@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (
 
 APP_NAME = "视频对比工具"
 APP_VERSION = "1.0.0.1"     # 重大更新后由用户指定升级
-TOOL_BUILD = "v22.18"       # 内部迭代号: 显示在窗口标题, 便于确认安装的是新构建
+TOOL_BUILD = "v22.19"       # 内部迭代号: 显示在窗口标题, 便于确认安装的是新构建
 MAX_PANES = 9
 LOW_MEM_THRESHOLD_MB = 500   # 系统可用内存低于此值时新分屏暂不自动加载(等用户强行加载)
 FRAME_CACHE = 3          # 每路帧缓存上限(播放时解码线程领先上限)
@@ -796,6 +796,8 @@ class VideoPane(QWidget):
         self._fps_marks = deque(maxlen=48)   # 播放中画面切换时刻(实测帧率)
         self._fps_playing = False        # 上一次 display_at 时的播放状态(检测起步清零)
         self._hw_backend = None          # 本路解码后端 ('cuda'/None=软解, 解码线程上报)
+        self._load_t0 = None             # 本轮加载开始时刻(看门狗/解码中提示用)
+        self._load_retries = 0           # 看门狗对本路已自动重试的次数(上限 3)
         self._press_pos = None
         self._press_button = None
         self._moved = False
@@ -866,6 +868,7 @@ class VideoPane(QWidget):
         self._disp = None
         self._pm = None
         self._pm_pts = None
+        self._load_t0 = time.monotonic()   # 看门狗: 无画面超时检测起点
         self.update()
 
     def clear_source(self):
@@ -1166,6 +1169,16 @@ class VideoPane(QWidget):
                            % (name, self._lowmem_msg))
             elif self._status == "empty":
                 p.drawText(self.rect(), Qt.AlignCenter, "未加载\n勾选左侧视频进行对比")
+            elif self._status == "eof":
+                p.drawText(self.rect(), Qt.AlignCenter, "该时间点无画面 (已到结尾)")
+            else:
+                # ready 但一帧都没解出来: 显式提示解码中, 不留静默黑屏
+                # (此前这种情况只画纯黑背景, 一旦解码线程卡住/死亡,
+                #  分屏就是"纯黑无文字", 用户无法分辨是没加载还是卡住了)
+                name = self.meta["name"] if self.meta else ""
+                secs = int(time.monotonic() - self._load_t0) if self._load_t0 else 0
+                p.drawText(self.rect(), Qt.AlignCenter,
+                           "正在解码 %s … %ds\n(长时间无画面会自动重试)" % (name, secs))
             return
         pm, rect = self._display_pixmap()
         x, y, dw, dh, zoom, cx, cy = rect
@@ -2024,6 +2037,15 @@ class CompareWindow(QMainWindow):
         self._barrier_timer.timeout.connect(
             lambda: self._flush_display(keep_pending=True))
 
+        # 解码看门狗: 分屏处于 ready 但迟迟没有第一帧时 ——
+        # ① 解码线程已静默退出(异常路径之外死亡) -> 立即重建解码源;
+        # ② 线程活着但 >12s 无画面(网络盘卡死/驱动挂起等) -> 重建解码源;
+        # 每路最多自动重试 3 次, 分屏内同步显示"正在解码…"提示。
+        self._wd_timer = QTimer(self)
+        self._wd_timer.setInterval(2000)
+        self._wd_timer.timeout.connect(self._watchdog_tick)
+        self._wd_timer.start()
+
         # ---- seek 等待浮窗: seek 超过 300ms 未完成时在进度条上方弹出,
         # 提示"正在跳转 + 已等待时长", 避免长距离 seek(网络盘/粗粒度容器)
         # 时用户以为软件卡死没反应。栅栏真正完成后隐藏 ----
@@ -2531,6 +2553,56 @@ class CompareWindow(QMainWindow):
             self._barrier_pending.discard(idx)
             if not self._barrier_pending:
                 self._flush_display()
+
+    def _watchdog_tick(self):
+        """解码看门狗: 分屏 ready 但始终没有第一帧时自动重建解码源。
+
+        覆盖两类此前"纯黑无文字"的静默故障:
+        ① 解码线程在异常兜底路径之外死亡(不发 error 也不发 frame);
+        ② 线程活着但卡死 >12s(网络盘无响应/硬解驱动挂起等)。
+        """
+        healed = False
+        for p, m in self._active_panes():
+            if p._disp is not None or p._status != "ready" or p._load_t0 is None:
+                continue
+            stuck_s = time.monotonic() - p._load_t0
+            th = getattr(p.source, "_thread", None)
+            dead = not (th.is_alive() if th is not None else True)
+            if p._load_retries >= 3:
+                continue   # 重试上限已到: 分屏内保持"正在解码"提示, 不无限循环
+            # 远距离 seek 在网络盘/粗粒度容器上可能合法耗时 10s 以上,
+            # 该场景放宽到 30s, 避免误杀正在工作的解码线程
+            limit = 30.0 if getattr(p.source, "mode", "") == "seeking" else 12.0
+            if not dead and stuck_s < limit:
+                p.update()   # 刷新"正在解码… Ns"的秒数显示
+                continue
+            p._load_retries += 1
+            reason = "线程已退出" if dead else "%.0f 秒无画面" % stuck_s
+            self._rebuild_pane_source(p, m)
+            self.statusBar().showMessage(
+                "检测到 [%s] 解码无响应(%s), 已自动重试 (%d/3)"
+                % (m["name"], reason, p._load_retries), 6000)
+            healed = True
+        if healed:
+            if self.playing:
+                for p, m in self._active_panes():
+                    if p._disp is None and p.source is not None:
+                        p._play_t0 = self._clock_t
+                        p.source.request_play(self._clock_t)
+            else:
+                self.seek_all(self._clock_t)
+
+    def _rebuild_pane_source(self, pane, meta):
+        """停掉旧解码源并为本路重建一个新的 (看门狗自愈/强行加载共用)。"""
+        pane.clear_source()          # stop 旧线程 (重试计数保留在 pane 上)
+        src = VideoSource(pane.idx, meta, pane._frames, pane._frames_lock,
+                          hw=self._hw_arg_for_index(pane.idx))
+        src.frameReady.connect(self._on_frame_ready)
+        src.statusChanged.connect(self._on_source_status)
+        src.hwStarted.connect(self._on_hw_started)
+        pane.set_source(src, meta)
+        if pane.idx < len(self.metas):
+            self.metas[pane.idx] = meta
 
     def _flush_display(self, keep_pending=False):
         """同步渲染点: 所有分屏在同一事件轮次内更新数据并一起重绘。
