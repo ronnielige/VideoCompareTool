@@ -23,7 +23,7 @@ import numpy as np
 import av
 
 from PySide6.QtCore import Qt, QTimer, QElapsedTimer, Signal, QObject, QRectF, QPointF, QSettings, QSize
-from PySide6.QtGui import QImage, QPainter, QColor, QFont, QFontMetrics, QKeySequence, QShortcut, QPalette, QPixmap, QIcon
+from PySide6.QtGui import QImage, QPainter, QColor, QFont, QFontMetrics, QKeySequence, QShortcut, QPalette, QPixmap, QIcon, QCursor
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QGridLayout, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QSlider, QFileDialog, QSizePolicy, QListWidget,
@@ -84,6 +84,7 @@ _HELP_HTML = _HELP_STYLE + '''
 <li><b>同步播放</b>：所有分屏帧级时间戳对齐，解码慢时自动等最慢一路，同步优先于实时。</li>
 <li><b>帧进 / 帧退</b>：← / → 快捷键，或在画面上<b>左键单击 = 帧退、右键单击 = 帧进</b>；所有分屏等全部解码到齐后一次性同帧切换。</li>
 <li><b>进度条</b>：拖动 / 点击后所有分屏跳到同一时间点。</li>
+<li><b>全屏控制条</b>：全屏模式下鼠标移到屏幕底部浮现播放 / 暂停与进度条，支持拖动 seek，移开后自动隐藏。</li>
 <li><b>AB 对比 (单屏)</b>：⇔ 按钮（恰好勾选 2 个视频时才会显示），两个视频合为一屏，拖中间分割线左右比较不同区域，滚轮 / 拖拽 / 双击同分屏。</li>
 <li><b>自动旋转</b>：带旋转元数据的视频（手机竖拍 / Rokid 眼镜等）自动转正显示，画面方向正常。</li>
 <li><b>缩放平移</b>：滚轮以鼠标为中心缩放，拖拽平移，所有分屏显示同一区域；双击在 适配 / 100% 间切换。</li>
@@ -1229,6 +1230,37 @@ class CompareWindow(QMainWindow):
         self._seek_timer.setInterval(80)
         self._seek_timer.timeout.connect(self._seek_preview)
         self._slider_dragging = False
+        self._drag_slider = None             # 正在拖动的进度条(主条/全屏条)
+
+        # 全屏悬浮控制条: 鼠标移到屏幕底部浮现, 支持播放/暂停与 seek
+        self._fs_bar = QFrame(self)
+        self._fs_bar.setObjectName('fsBar')
+        fl = QHBoxLayout(self._fs_bar)
+        fl.setContentsMargins(12, 6, 12, 6)
+        fl.setSpacing(8)
+        self.btn_play_fs = QPushButton('▶')
+        self.btn_play_fs.setFixedWidth(36)
+        self.btn_play_fs.setToolTip('播放/暂停 (空格)')
+        self.btn_play_fs.clicked.connect(self.toggle_play)
+        fl.addWidget(self.btn_play_fs)
+        self.slider_fs = QSlider(Qt.Horizontal)
+        self.slider_fs.setRange(0, 0)
+        self.slider_fs.setToolTip('拖动: 所有视频跳到对应时间点')
+        self.slider_fs.sliderPressed.connect(self._on_slider_press)
+        self.slider_fs.sliderReleased.connect(self._on_slider_release)
+        self.slider_fs.valueChanged.connect(self._on_slider_moved)
+        fl.addWidget(self.slider_fs, 1)
+        self.time_label_fs = QLabel('00:00.000 / 00:00.000')
+        self.time_label_fs.setObjectName('timeLabel')
+        fl.addWidget(self.time_label_fs)
+        self._fs_bar.hide()
+        self._fs_bar_timer = QTimer(self)    # 悬浮条自动隐藏
+        self._fs_bar_timer.setSingleShot(True)
+        self._fs_bar_timer.setInterval(2500)
+        self._fs_bar_timer.timeout.connect(self._fs_bar_timeout)
+        self._fs_poll = QTimer(self)         # 全屏时轮询鼠标位置(底部区浮现)
+        self._fs_poll.setInterval(120)
+        self._fs_poll.timeout.connect(self._fs_poll_cursor)
 
         # 帧栅栏(seek 同步渲染): seek 后等所有路出帧, 再统一绘制,
         # 避免各分屏因解码快慢不同先后切换画面(割裂感)。
@@ -1437,6 +1469,10 @@ class CompareWindow(QMainWindow):
         self.slider.setRange(0, int(self.duration * 1000))
         self.slider.setValue(int(self._clock_t * 1000))
         self.slider.blockSignals(False)
+        self.slider_fs.blockSignals(True)
+        self.slider_fs.setRange(0, int(self.duration * 1000))
+        self.slider_fs.setValue(int(self._clock_t * 1000))
+        self.slider_fs.blockSignals(False)
 
         if n:
             if split:
@@ -1564,6 +1600,7 @@ class CompareWindow(QMainWindow):
             self._clock_t = 0.0
         self.playing = True
         self.btn_play.setText('⏸ 暂停')
+        self.btn_play_fs.setText('⏸')
         self._t0 = self._clock_t
         self._elapsed.restart()
         self._last_tick_ms = None
@@ -1578,6 +1615,7 @@ class CompareWindow(QMainWindow):
             return
         self.playing = False
         self.btn_play.setText('▶ 播放')
+        self.btn_play_fs.setText('▶')
         self._tick.stop()
         for p, m in self._active_panes():
             p._play_t0 = None
@@ -1693,9 +1731,10 @@ class CompareWindow(QMainWindow):
             # 同一 tick 内统一重绘: 所有分屏画面同帧切换(即使某路本 tick
             # 无新帧, 也与其他路一起重绘旧帧, 保持节奏一致)
             self._repaint_all()
-        self.slider.blockSignals(True)
-        self.slider.setValue(int(t * 1000))
-        self.slider.blockSignals(False)
+        for s in (self.slider, self.slider_fs):
+            s.blockSignals(True)
+            s.setValue(int(t * 1000))
+            s.blockSignals(False)
         self._update_time_label()
         if self.duration > 0 and t >= self.duration:
             self.pause()
@@ -1706,7 +1745,9 @@ class CompareWindow(QMainWindow):
                 s = 0.0
             m = int(s // 60)
             return "%02d:%06.3f" % (m, s - m * 60)
-        self.time_label.setText("%s / %s" % (fmt(self._clock_t), fmt(self.duration)))
+        txt = "%s / %s" % (fmt(self._clock_t), fmt(self.duration))
+        self.time_label.setText(txt)
+        self.time_label_fs.setText(txt)
 
     def apply_100(self):
         for p, m in self._active_panes():
@@ -1718,6 +1759,7 @@ class CompareWindow(QMainWindow):
 
     # ---------------- 进度条 ----------------
     def _on_slider_press(self):
+        self._drag_slider = self.sender()    # 主条/全屏条都可能触发
         self._slider_dragging = True
         self.pause()
 
@@ -1727,12 +1769,15 @@ class CompareWindow(QMainWindow):
 
     def _seek_preview(self):
         if self._slider_dragging:
-            self.seek_all(self.slider.value() / 1000.0)
+            s = self._drag_slider if isinstance(self._drag_slider, QSlider) else self.slider
+            self.seek_all(s.value() / 1000.0)
 
     def _on_slider_release(self):
         self._slider_dragging = False
         self._seek_timer.stop()
-        self.seek_all(self.slider.value() / 1000.0)
+        s = self._drag_slider if isinstance(self._drag_slider, QSlider) else self.slider
+        self._drag_slider = None
+        self.seek_all(s.value() / 1000.0)
 
     # ---------------- 全屏 ----------------
     def _escape_pressed(self):
@@ -1752,10 +1797,14 @@ class CompareWindow(QMainWindow):
             self.btn_fs_exit.setVisible(True)
             self.btn_fs_exit.raise_()
             self._fs_mode = True
+            self._fs_poll.start()
         else:
             self._exit_fullscreen_mode()
 
     def _exit_fullscreen_mode(self):
+        self._fs_poll.stop()
+        self._fs_bar_timer.stop()
+        self._fs_bar.hide()
         self.showNormal()
         self.tool_bar_widget.setVisible(True)
         self.statusBar().setVisible(True)
@@ -1764,6 +1813,39 @@ class CompareWindow(QMainWindow):
         self.btn_fs.setText('⛶')
         self.btn_fs_exit.setVisible(False)
         self._fs_mode = False
+
+    # ---------------- 全屏悬浮控制条 ----------------
+    def _fs_poll_cursor(self):
+        """全屏时轮询鼠标位置: 移到底部区域浮现控制条, 离开后自动隐藏。"""
+        if not self._fs_mode:
+            return
+        pos = self.mapFromGlobal(QCursor.pos())
+        in_zone = pos.y() >= self.height() - 80
+        over_bar = self._fs_bar.isVisible() and self._fs_bar.geometry().contains(pos)
+        if in_zone or over_bar:
+            if not self._fs_bar.isVisible():
+                self._show_fs_bar()
+            self._fs_bar_timer.start()   # 持续停留则持续延后隐藏
+
+    def _show_fs_bar(self):
+        bw = min(max(560, self.width() // 2), self.width() - 32)
+        self._fs_bar.setGeometry((self.width() - bw) // 2,
+                                 self.height() - 58, bw, 44)
+        self.slider_fs.blockSignals(True)
+        self.slider_fs.setValue(self.slider.value())
+        self.slider_fs.blockSignals(False)
+        self._fs_bar.show()
+        self._fs_bar.raise_()
+        self._fs_bar_timer.start()
+
+    def _fs_bar_timeout(self):
+        """悬浮条隐藏前确认鼠标已离开底部区/条本身, 否则延后再藏。"""
+        pos = self.mapFromGlobal(QCursor.pos())
+        if self._fs_mode and (pos.y() >= self.height() - 80
+                              or self._fs_bar.geometry().contains(pos)):
+            self._fs_bar_timer.start()
+        else:
+            self._fs_bar.hide()
 
     def toggle_left_panel(self):
         vis = self.left_panel.isVisible()
@@ -1841,6 +1923,31 @@ QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
 QToolTip {
     background: #2b3440; color: #ffffff; border: none;
     padding: 6px 9px; border-radius: 4px; font-size: 12px;
+}
+
+/* 全屏底部悬浮控制条 */
+QFrame#fsBar {
+    background: rgba(18, 20, 26, 215);
+    border: 1px solid rgba(255, 255, 255, 32);
+    border-radius: 10px;
+}
+QFrame#fsBar QPushButton {
+    background: rgba(255, 255, 255, 42); color: #eef1f5;
+    border: none; border-radius: 6px; padding: 4px 0; font-size: 15px;
+}
+QFrame#fsBar QPushButton:hover  { background: rgba(255, 255, 255, 72); }
+QFrame#fsBar QPushButton:pressed { background: rgba(255, 255, 255, 96); }
+QFrame#fsBar QLabel { color: #d7dde5; font-size: 12px; }
+QFrame#fsBar QSlider { height: 22px; }
+QFrame#fsBar QSlider::groove:horizontal {
+    height: 5px; background: rgba(255, 255, 255, 58); border-radius: 2px;
+}
+QFrame#fsBar QSlider::handle:horizontal {
+    width: 13px; margin: -5px 0; border-radius: 6px; background: #4d94e8;
+}
+QFrame#fsBar QSlider::handle:horizontal:hover { background: #7ab2f2; }
+QFrame#fsBar QSlider::sub-page:horizontal {
+    background: #4d94e8; border-radius: 2px;
 }
 '''
 
