@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QGridLayout, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QSlider, QFileDialog, QSizePolicy, QListWidget,
     QListWidgetItem, QCheckBox, QFrame, QSplitter, QStatusBar, QAbstractItemView,
+    QComboBox,
     QDialog, QTextBrowser, QStyle, QToolTip,
 )
 
@@ -62,6 +63,25 @@ def _pick_hw_backend():
                     continue
             _HW_PROBED = True
         return _HW_OK_BACKEND
+
+
+_HW_ALL_PROBES = None                 # {backend: bool} 逐后端探测缓存
+
+
+def _probe_all_backends():
+    """逐个探测所有硬解后端的可用性 (下拉列表置灰不可用项)。"""
+    global _HW_ALL_PROBES
+    with _HW_CACHE_LOCK:
+        if _HW_ALL_PROBES is None:
+            all_be = sorted(set(HW_BACKENDS) | {'qsv', 'amf', 'd3d12va'})
+            _HW_ALL_PROBES = {}
+            for be in all_be:
+                try:
+                    av.codec.hwaccel.HWAccel(be)
+                    _HW_ALL_PROBES[be] = True
+                except Exception:
+                    _HW_ALL_PROBES[be] = False
+        return _HW_ALL_PROBES
 
 
 def resource_path(name):
@@ -268,11 +288,13 @@ class VideoSource(QObject):
     statusChanged = Signal(int, str)     # pane_idx, 'error:..' / 'eof'
     hwStarted = Signal(int, str)         # pane_idx, 硬解后端名 (如 'cuda')
 
-    def __init__(self, idx, meta, frames, frames_lock, hw=False):
+    def __init__(self, idx, meta, frames, frames_lock, hw=None):
         super().__init__()
         self.idx = idx
         self.meta = meta
-        self._hw = bool(hw)              # 是否尝试硬解 (失败自动回退软解)
+        # 硬解设置: None/False=软解, 'auto'=自动探测, 'cuda'/'qsv'/...=指定后端
+        # (打开失败自动回退软解)
+        self._hw = hw
         # 流起始时间(秒): 内部所有 pts 均为归一化值 (原始 PTS - start_time),
         # seek 定位时再加回去换算成容器原始时间
         self._t0 = float(meta.get("start_time", 0.0) or 0.0) if meta else 0.0
@@ -315,7 +337,8 @@ class VideoSource(QObject):
             ctn = None
             hw_used = None
             if self._hw:
-                be = _pick_hw_backend()
+                # 'auto'=按 cuda→d3d11va→dxva2 探测; 指定后端名则直接用
+                be = _pick_hw_backend() if self._hw == 'auto' else self._hw
                 if be:
                     try:
                         ctn = av.open(self.meta["path"],
@@ -1350,19 +1373,29 @@ class CompareWindow(QMainWindow):
         self.btn_fs.setToolTip('全屏对比模式: 只保留分屏 (F11 进入, F11 或 Esc 退出)')
         self.btn_fs.clicked.connect(self.toggle_fullscreen_mode)
         tool.addWidget(self.btn_fs)
-        # 硬解开关: 切换后重建解码源 (rebuild_panes 会按当前时钟恢复画面)。
-        # 默认关闭: GPU 通常只有 1 个 NVDEC/解码引擎, 多路并发硬解会排队,
-        # 多分屏 seek 同步性下降; 单路或少路 + CPU 吃紧时开启更划算
-        self.chk_hw = QCheckBox('硬解')
-        self.chk_hw.setChecked(False)
-        self.chk_hw.setToolTip(
-            'GPU 硬件解码 (cuda/d3d11va/dxva2 自动选择)\n'
-            '大幅降低 CPU 占用, 不可用或编码不支持时自动回退软解\n'
+        # 解码方式下拉列表: 软解 / 自动 / 按厂商选硬解。
+        # 默认软解: GPU 解码引擎通常只有 1 个, 多路并发硬解会排队,
+        # 多分屏 seek 同步性下降; 单路或少路 + CPU 吃紧时选硬解更划算
+        self.cmb_hw = QComboBox()
+        for label, val in (('软解', None), ('自动选择', 'auto'),
+                           ('NVIDIA (NVDEC)', 'cuda'), ('Intel (QSV)', 'qsv'),
+                           ('AMD (AMF)', 'amf'), ('D3D11VA', 'd3d11va'),
+                           ('DXVA2', 'dxva2')):
+            self.cmb_hw.addItem(label, val)
+        # 本机不可用的后端置灰 (探测一次缓存)
+        probes = _probe_all_backends()
+        for i in range(self.cmb_hw.count()):
+            v = self.cmb_hw.itemData(i)
+            if isinstance(v, str) and v != 'auto' and not probes.get(v):
+                self.cmb_hw.model().item(i).setEnabled(False)
+        self.cmb_hw.setCurrentIndex(0)
+        self.cmb_hw.setToolTip(
+            '解码方式: 软解(CPU) / GPU 硬件解码\n'
+            '硬解大幅降低 CPU 占用, 编码不支持时自动回退软解\n'
             '注意: GPU 解码引擎通常只有 1 个, 多路同时硬解会排队,\n'
-            '分屏越多 CPU 反而影响不大时不建议开启\n'
-            '切换后按当前时间点重建所有分屏')
-        self.chk_hw.toggled.connect(self._on_hw_toggled)
-        tool.addWidget(self.chk_hw)
+            '分屏越多不建议开启\n切换后按当前时间点重建所有分屏')
+        self.cmb_hw.currentIndexChanged.connect(self._on_hw_toggled)
+        tool.addWidget(self.cmb_hw)
         b_help = QPushButton()
         b_help.setIcon(self.style().standardIcon(QStyle.SP_MessageBoxQuestion))
         b_help.setFixedSize(30, 26)
@@ -1674,7 +1707,7 @@ class CompareWindow(QMainWindow):
                         % (free, LOW_MEM_THRESHOLD_MB))
                     continue
                 src = VideoSource(i, meta, pane._frames, pane._frames_lock,
-                                  hw=self.chk_hw.isChecked())
+                                  hw=self._hw_setting())
                 src.frameReady.connect(self._on_frame_ready)
                 src.statusChanged.connect(self._on_source_status)
                 src.hwStarted.connect(self._on_hw_started)
@@ -1699,8 +1732,12 @@ class CompareWindow(QMainWindow):
         self._update_time_label()
         self.vs.set_fit()
 
-    def _on_hw_toggled(self, _on):
-        """切换硬解: 重建解码源, rebuild_panes 末尾按当前时钟 seek_all 恢复画面。"""
+    def _hw_setting(self):
+        """当前解码设置: None=软解, 'auto'=自动, 或具体后端名。"""
+        return self.cmb_hw.currentData()
+
+    def _on_hw_toggled(self, _idx=None):
+        """切换解码方式: 重建解码源, rebuild_panes 末尾按当前时钟 seek_all 恢复画面。"""
         self.rebuild_panes()
 
     def _on_hw_started(self, idx, backend):
@@ -1716,7 +1753,7 @@ class CompareWindow(QMainWindow):
         if pane.source is not None or meta is None:
             return
         src = VideoSource(idx, meta, pane._frames, pane._frames_lock,
-                          hw=self.chk_hw.isChecked())
+                          hw=self._hw_setting())
         src.frameReady.connect(self._on_frame_ready)
         src.statusChanged.connect(self._on_source_status)
         src.hwStarted.connect(self._on_hw_started)
