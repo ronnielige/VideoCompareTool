@@ -28,8 +28,7 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QGridLayout, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QSlider, QFileDialog, QSizePolicy, QListWidget,
     QListWidgetItem, QCheckBox, QFrame, QSplitter, QStatusBar, QAbstractItemView,
-    QComboBox,
-    QDialog, QTextBrowser, QStyle, QToolTip,
+    QDialog, QTextBrowser, QStyle, QToolTip, QRadioButton, QButtonGroup,
 )
 
 APP_NAME = "视频对比工具"
@@ -41,47 +40,36 @@ WHEEL_STEP = 1.25        # 滚轮缩放系数
 DRAG_THRESH = 5          # 判定拖动的像素阈值
 DECODE_THREADS = 8       # 每路解码线程数 (h264 帧级多线程)
 HW_BACKENDS = ('cuda', 'd3d11va', 'dxva2')   # 硬解后端尝试顺序
+HW_BACKENDS_ALL = ('cuda', 'qsv', 'amf', 'd3d11va', 'dxva2', 'd3d12va')
+# 后端 -> 标题徽章显示名 (cuda 是 NVIDIA 的 NVDEC 引擎)
+HW_LABEL = {'cuda': 'NVDEC', 'qsv': 'QSV', 'amf': 'AMF',
+            'd3d11va': 'D3D11VA', 'dxva2': 'DXVA2', 'd3d12va': 'D3D12VA'}
 
 # 模块级硬解后端探测缓存: 首次使用时逐个构造 hwdevice, 成功的后端记下,
-# 后续所有解码线程直接复用探测结果, 避免每路视频重复构造三个 hwdevice
+# 后续所有解码线程直接复用探测结果, 避免每路视频重复构造 hwdevice
 _HW_CACHE_LOCK = threading.Lock()
-_HW_OK_BACKEND = None
-_HW_PROBED = False
-
-
-def _pick_hw_backend():
-    """返回本机可用的硬解后端名 (HWAccel 构造成功即认为可用), 无则 None。"""
-    global _HW_OK_BACKEND, _HW_PROBED
-    with _HW_CACHE_LOCK:
-        if not _HW_PROBED:
-            for be in HW_BACKENDS:
-                try:
-                    av.codec.hwaccel.HWAccel(be)
-                    _HW_OK_BACKEND = be
-                    break
-                except Exception:
-                    continue
-            _HW_PROBED = True
-        return _HW_OK_BACKEND
-
-
 _HW_ALL_PROBES = None                 # {backend: bool} 逐后端探测缓存
 
 
 def _probe_all_backends():
-    """逐个探测所有硬解后端的可用性 (下拉列表置灰不可用项)。"""
+    """逐个探测所有硬解后端的可用性 (设置浮窗置灰不可用项)。"""
     global _HW_ALL_PROBES
     with _HW_CACHE_LOCK:
         if _HW_ALL_PROBES is None:
-            all_be = sorted(set(HW_BACKENDS) | {'qsv', 'amf', 'd3d12va'})
             _HW_ALL_PROBES = {}
-            for be in all_be:
+            for be in HW_BACKENDS_ALL:
                 try:
                     av.codec.hwaccel.HWAccel(be)
                     _HW_ALL_PROBES[be] = True
                 except Exception:
                     _HW_ALL_PROBES[be] = False
         return _HW_ALL_PROBES
+
+
+def available_backends():
+    """本机可用的硬解后端列表 (按 HW_BACKENDS_ALL 顺序)。"""
+    probes = _probe_all_backends()
+    return [be for be in HW_BACKENDS_ALL if probes.get(be)]
 
 
 def resource_path(name):
@@ -168,6 +156,7 @@ _HELP_HTML = _HELP_STYLE + '''
 <li><b>实时帧率</b>：播放中每个分屏右上角显示实测显示帧率（绿色 fps 徽章，暂停/帧进时隐藏）。</li>
 <li><b>多分辨率归一</b>：分辨率不同的视频自动以最高分辨率为基准归一，画面内容区域一致。</li>
 <li><b>内存保护</b>：系统可用内存低于 500MB 时，新勾选的分屏暂不自动解码，分屏内显示提示和「强行加载」按钮，由用户决定是否加载（加载后可能卡顿）。</li>
+<li><b>解码设置</b>：工具栏 ⚙ 按钮（帮助按钮左侧）弹出浮窗，可切换<b>软解 / 自动分配 / 指定硬解后端</b>（NVDEC/QSV/AMF/D3D11VA/DXVA2）。自动分配会把各路视频分摊到不同硬解设备，降低整机 CPU 占用；分屏左上角标题实时显示本路解码方式（绿色=硬解，灰色=软解）。</li>
 <li><b>全屏对比</b>：F11 只保留分屏，F11 或 Esc 退出。</li>
 </ul>
 
@@ -286,14 +275,14 @@ class VideoSource(QObject):
     """一路视频的解码线程封装。UI 通过命令队列交互, 帧写共享缓存。"""
     frameReady = Signal(int, float, object)   # pane_idx, pts, seek 代数(gen)
     statusChanged = Signal(int, str)     # pane_idx, 'error:..' / 'eof'
-    hwStarted = Signal(int, str)         # pane_idx, 硬解后端名 (如 'cuda')
+    hwStarted = Signal(int, object)      # pane_idx, 实际解码后端名 (None=软解)
 
     def __init__(self, idx, meta, frames, frames_lock, hw=None):
         super().__init__()
         self.idx = idx
         self.meta = meta
-        # 硬解设置: None/False=软解, 'auto'=自动探测, 'cuda'/'qsv'/...=指定后端
-        # (打开失败自动回退软解)
+        # 硬解设置: None=软解, 或指定后端名('cuda'/'qsv'/...)。
+        # (auto 模式由窗口端先按分屏序号分配好后端名再传入; 打开失败自动换后端/回退软解)
         self._hw = hw
         # 流起始时间(秒): 内部所有 pts 均为归一化值 (原始 PTS - start_time),
         # seek 定位时再加回去换算成容器原始时间
@@ -337,15 +326,21 @@ class VideoSource(QObject):
             ctn = None
             hw_used = None
             if self._hw:
-                # 'auto'=按 cuda→d3d11va→dxva2 探测; 指定后端名则直接用
-                be = _pick_hw_backend() if self._hw == 'auto' else self._hw
-                if be:
+                # 指定后端名打开; 失败(编码不支持等)则依次尝试其余可用后端,
+                # 尽量让每路都跑在硬解上, 全部失败才回退软解
+                tried = []
+                for be in ([self._hw] + [b for b in available_backends()
+                                         if b != self._hw]):
+                    if be in tried:
+                        continue
+                    tried.append(be)
                     try:
                         ctn = av.open(self.meta["path"],
                                       hwaccel=av.codec.hwaccel.HWAccel(be))
                         hw_used = be
+                        break
                     except Exception:
-                        ctn = None    # 该流硬解打开失败, 回退软解
+                        ctn = None
             if ctn is None:
                 ctn = av.open(self.meta["path"])
             st = ctn.streams.video[0]
@@ -355,8 +350,7 @@ class VideoSource(QObject):
                 cc.thread_count = DECODE_THREADS
                 if DECODE_THREADS > 1:
                     cc.thread_type = av.codec.context.ThreadType.FRAME
-            else:
-                self.hwStarted.emit(self.idx, hw_used)
+            self.hwStarted.emit(self.idx, hw_used)   # None=软解 (标题徽章用)
         except Exception as e:
             self.statusChanged.emit(self.idx, "error:%s" % e)
             return
@@ -640,6 +634,7 @@ class VideoPane(QWidget):
         self._play_t0 = None             # 播放起点(追帧过滤用), pause/seek 时清除
         self._fps_marks = deque(maxlen=48)   # 播放中画面切换时刻(实测帧率)
         self._fps_playing = False        # 上一次 display_at 时的播放状态(检测起步清零)
+        self._hw_backend = None          # 本路解码后端 ('cuda'/None=软解, 解码线程上报)
         self._press_pos = None
         self._press_button = None
         self._moved = False
@@ -978,15 +973,24 @@ class VideoPane(QWidget):
             p.drawPixmap(QRectF(tx0, ty0, tx1 - tx0, ty1 - ty0), pm,
                          QRectF((tx0 - x) / k, (ty0 - y) / k,
                                 (tx1 - tx0) / k, (ty1 - ty0) / k))
-        # 标题条
+        # 标题条: 名称 + 分辨率帧率 + 解码后端徽章(绿色=硬解, 灰=软解)
         name = self.meta["name"] if self.meta else ""
         info = ("%dx%d %.2ffps" % (self.meta["width"], self.meta["height"],
                                    self.meta["fps"])) if self.meta else ""
+        hw_txt = ("" if self._hw_backend is None else
+                  "  ·  %s" % HW_LABEL.get(self._hw_backend,
+                                           str(self._hw_backend).upper()))
+        base_txt = "%s  %s" % (name, info)
         p.fillRect(0, 0, self.width(), 24, QColor(0, 0, 0, 150))
-        p.setPen(QColor(240, 240, 240))
         f = QFont(); f.setPointSize(9)
         p.setFont(f)
-        p.drawText(8, 16, "%s  %s" % (name, info))
+        fm_t = QFontMetrics(f)
+        p.setPen(QColor(240, 240, 240))
+        p.drawText(8, 16, base_txt)
+        if hw_txt:
+            p.setPen(QColor(140, 235, 160) if self._hw_backend
+                     else QColor(150, 155, 165))
+            p.drawText(8 + fm_t.horizontalAdvance(base_txt), 16, hw_txt)
         # 右上角: 实时播放帧率(绿色, 播放中且样本充足) / EOF 标记(避让帧率徽章)
         fps_m = self.measured_fps()
         fps_rect_x = self.width() - 44
@@ -1109,7 +1113,10 @@ class WipePane(QWidget):
             name = meta["name"] if meta else ""
             info = ("%dx%d %.2ffps" % (meta["width"], meta["height"],
                                        meta["fps"])) if meta else ""
-            txt = "%s  %s" % (name, info)
+            hw_txt = ("" if pt._hw_backend is None else
+                      "  ·  %s" % HW_LABEL.get(pt._hw_backend,
+                                               str(pt._hw_backend).upper()))
+            txt = "%s  %s%s" % (name, info, hw_txt)
             tw = fm.horizontalAdvance(txt) + 12
             if align_left:
                 p.fillRect(0, 0, int(tw), 22, QColor(0, 0, 0, 150))
@@ -1276,6 +1283,11 @@ class CompareWindow(QMainWindow):
         # 持久化设置(QSettings, Windows 下存注册表): 记住上次打开视频的目录
         self._settings = QSettings("ArcVideoTools", "VideoCompareTool")
         self._last_dir = self._settings.value("last_dir", "", str) or ""
+        # 解码方式: None=软解(默认), 'auto'=自动分配, 或指定后端名; 跨启动记忆
+        self._hw_mode = None
+        _saved_hw = self._settings.value("hwMode", "", str)
+        if _saved_hw == "auto" or _saved_hw in HW_BACKENDS_ALL:
+            self._hw_mode = _saved_hw
         self.duration = 0.0
         self.playing = False
         self._clock_t = 0.0
@@ -1373,35 +1385,34 @@ class CompareWindow(QMainWindow):
         self.btn_fs.setToolTip('全屏对比模式: 只保留分屏 (F11 进入, F11 或 Esc 退出)')
         self.btn_fs.clicked.connect(self.toggle_fullscreen_mode)
         tool.addWidget(self.btn_fs)
-        # 解码方式下拉列表: 软解 / 自动 / 按厂商选硬解。
-        # 默认软解: GPU 解码引擎通常只有 1 个, 多路并发硬解会排队,
-        # 多分屏 seek 同步性下降; 单路或少路 + CPU 吃紧时选硬解更划算
-        self.cmb_hw = QComboBox()
-        for label, val in (('软解', None), ('自动选择', 'auto'),
-                           ('NVIDIA (NVDEC)', 'cuda'), ('Intel (QSV)', 'qsv'),
-                           ('AMD (AMF)', 'amf'), ('D3D11VA', 'd3d11va'),
-                           ('DXVA2', 'dxva2')):
-            self.cmb_hw.addItem(label, val)
-        # 本机不可用的后端置灰 (探测一次缓存)
-        probes = _probe_all_backends()
-        for i in range(self.cmb_hw.count()):
-            v = self.cmb_hw.itemData(i)
-            if isinstance(v, str) and v != 'auto' and not probes.get(v):
-                self.cmb_hw.model().item(i).setEnabled(False)
-        self.cmb_hw.setCurrentIndex(0)
-        self.cmb_hw.setToolTip(
-            '解码方式: 软解(CPU) / GPU 硬件解码\n'
-            '硬解大幅降低 CPU 占用, 编码不支持时自动回退软解\n'
-            '注意: GPU 解码引擎通常只有 1 个, 多路同时硬解会排队,\n'
-            '分屏越多不建议开启\n切换后按当前时间点重建所有分屏')
-        self.cmb_hw.currentIndexChanged.connect(self._on_hw_toggled)
-        tool.addWidget(self.cmb_hw)
+        # 解码设置按钮(齿轮): 点击弹出浮窗配置软解/自动分配/指定硬解后端。
+        # 默认软解: GPU 解码引擎通常只有 1 个, 多路并发硬解会排队;
+        # 自动分配模式会把各路分摊到不同后端, 尽量都跑硬解
+        self.btn_hw = QPushButton()
+        self.btn_hw.setObjectName('btnGear')
+        pm_gear = QPixmap(18, 18)
+        pm_gear.fill(Qt.transparent)
+        pg = QPainter(pm_gear)
+        pg.setRenderHint(QPainter.Antialiasing, True)
+        gf = QFont(); gf.setPointSize(13)
+        pg.setFont(gf)
+        pg.setPen(QColor(120, 126, 136))
+        pg.drawText(pm_gear.rect(), Qt.AlignCenter, '⚙')
+        pg.end()
+        self.btn_hw.setIcon(QIcon(pm_gear))
+        self.btn_hw.setIconSize(QSize(18, 18))
+        self.btn_hw.setFixedSize(30, 26)
+        self.btn_hw.setToolTip('解码设置: 软解 / 自动分配硬解 / 指定硬解后端')
+        self.btn_hw.setCursor(Qt.PointingHandCursor)
+        self.btn_hw.clicked.connect(self._show_decode_settings)
+        tool.addWidget(self.btn_hw)
         b_help = QPushButton()
         b_help.setIcon(self.style().standardIcon(QStyle.SP_MessageBoxQuestion))
         b_help.setFixedSize(30, 26)
         b_help.setIconSize(QSize(16, 16))
         b_help.setToolTip('使用帮助: 功能项与快捷键 (F1)')
         b_help.setCursor(Qt.PointingHandCursor)
+        self.b_help = b_help
         b_help.clicked.connect(lambda: show_help_dialog(self))
         tool.addWidget(b_help)
         tool_widget = QFrame()
@@ -1726,7 +1737,7 @@ class CompareWindow(QMainWindow):
                         % (free, LOW_MEM_THRESHOLD_MB))
                     continue
                 src = VideoSource(i, meta, pane._frames, pane._frames_lock,
-                                  hw=self._hw_setting())
+                                  hw=self._hw_arg_for_index(i))
                 src.frameReady.connect(self._on_frame_ready)
                 src.statusChanged.connect(self._on_source_status)
                 src.hwStarted.connect(self._on_hw_started)
@@ -1752,17 +1763,90 @@ class CompareWindow(QMainWindow):
         self.vs.set_fit()
 
     def _hw_setting(self):
-        """当前解码设置: None=软解, 'auto'=自动, 或具体后端名。"""
-        return self.cmb_hw.currentData()
+        """当前解码设置: None=软解, 'auto'=自动分配, 或具体后端名。"""
+        return self._hw_mode
+
+    def _hw_arg_for_index(self, i, mode=None):
+        """第 i 路应使用的硬解后端。
+
+        'auto' 模式: 按 cuda/qsv/amf/d3d11va/dxva2/d3d12va 顺序对可用后端
+        轮转分配(不同后端对应不同解码引擎/GPU), 尽量让多路分摊硬解、
+        降低整机 CPU 消耗; 没有可用后端时退回软解。
+        """
+        mode = self._hw_mode if mode is None else mode
+        if mode is None:
+            return None
+        if mode != 'auto':
+            return mode
+        avail = available_backends()
+        return avail[i % len(avail)] if avail else None
+
+    def _set_hw_mode(self, mode):
+        """设置浮窗选择新解码方式: 记忆并按当前时间点重建所有分屏。"""
+        if mode == self._hw_mode:
+            return
+        self._hw_mode = mode
+        self._settings.setValue('hwMode', mode or 'sw')
+        self._on_hw_toggled()
+
+    def _show_decode_settings(self):
+        """齿轮按钮弹出解码设置浮窗 (点击浮窗外自动关闭)。"""
+        dlg = QDialog(self, Qt.Popup | Qt.FramelessWindowHint)
+        v = QVBoxLayout(dlg)
+        v.setContentsMargins(16, 12, 16, 12)
+        v.setSpacing(6)
+        lab = QLabel('解码设置')
+        f0 = lab.font(); f0.setBold(True); lab.setFont(f0)
+        v.addWidget(lab)
+        probes = _probe_all_backends()
+        opts = [
+            (None, '软解 (CPU)'),
+            ('auto', '自动分配 (多路分摊不同硬解后端)'),
+            ('cuda', 'NVIDIA (NVDEC)'),
+            ('qsv', 'Intel (QSV)'),
+            ('amf', 'AMD (AMF)'),
+            ('d3d11va', 'D3D11VA'),
+            ('dxva2', 'DXVA2'),
+        ]
+        grp = QButtonGroup(dlg)
+        for val, label in opts:
+            rb = QRadioButton(label)
+            if isinstance(val, str) and val != 'auto' and not probes.get(val):
+                rb.setEnabled(False)
+                rb.setToolTip('本机不可用 (无对应设备或驱动)')
+            rb.setChecked(self._hw_mode == val)
+            rb.toggled.connect(
+                lambda on, val=val: self._set_hw_mode(val) if on else None)
+            grp.addButton(rb)
+            v.addWidget(rb)
+        tip = QLabel('硬解失败会自动回退软解; 多路同一 GPU 硬解会排队,'
+                     '自动分配可把各路分摊到不同设备')
+        tip.setWordWrap(True)
+        tip.setStyleSheet('color:#8a94a2; font-size:11px;')
+        v.addWidget(tip)
+        dlg.adjustSize()
+        btn_pos = self.btn_hw.mapToGlobal(self.btn_hw.rect().bottomLeft())
+        scr = QApplication.primaryScreen().availableGeometry()
+        x = min(btn_pos.x(), scr.right() - dlg.width() - 8)
+        y = btn_pos.y() + 4
+        if y + dlg.height() > scr.bottom():
+            y = btn_pos.y() - dlg.height() - 4   # 下方放不下改挂上方
+        dlg.move(max(8, x), max(8, y))
+        dlg.show()
+        self._hw_popup = dlg   # 持引用防被回收; Qt.Popup 点击浮窗外自动关闭
 
     def _on_hw_toggled(self, _idx=None):
         """切换解码方式: 重建解码源, rebuild_panes 末尾按当前时钟 seek_all 恢复画面。"""
         self.rebuild_panes()
 
     def _on_hw_started(self, idx, backend):
-        """某一路硬解生效: 状态栏提示 (首次后端名会变, 简单每次都提示)。"""
-        self.statusBar().showMessage(
-            '第 %d 路使用 GPU 硬解 (%s)' % (idx + 1, backend), 3000)
+        """某一路解码线程就绪: 更新分屏标题解码徽章, 硬解时状态栏提示。"""
+        if 0 <= idx < len(self.panes):
+            self.panes[idx]._hw_backend = backend
+            self.panes[idx].update()
+        if backend:
+            self.statusBar().showMessage(
+                '第 %d 路使用 GPU 硬解 (%s)' % (idx + 1, backend), 3000)
 
     def _show_seek_tip(self):
         """seek 超过 300ms 未完成: 在当前可见进度条上方弹出等待提示。"""
@@ -1801,7 +1885,7 @@ class CompareWindow(QMainWindow):
         if pane.source is not None or meta is None:
             return
         src = VideoSource(idx, meta, pane._frames, pane._frames_lock,
-                          hw=self._hw_setting())
+                          hw=self._hw_arg_for_index(idx))
         src.frameReady.connect(self._on_frame_ready)
         src.statusChanged.connect(self._on_source_status)
         src.hwStarted.connect(self._on_hw_started)
