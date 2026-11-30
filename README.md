@@ -68,6 +68,16 @@ python -m PyInstaller --noconfirm --onefile --windowed --icon icon.ico ^
 
 > Linux / macOS 下 `--add-data` 的分隔符用 `:`。
 
+## 常见问题
+
+### 启动报错 "DLL load failed while importing frame: 应用程序控制策略已阻止此文件"
+
+这不是程序 bug，是电脑上的**安全策略拦截了未签名的解码器 DLL**（`_internal\av.libs\` 下的 ffmpeg DLL）。代码层无法绕过，按下面顺序处理：
+
+1. **Windows 11 智能应用控制 (Smart App Control)**：设置 → 隐私和安全性 → Windows 安全中心 → 应用和浏览器控制 → 智能应用控制设置 → 选择"关闭"（注意：一旦关闭无法重新开启）。个人电脑推荐此方式。
+2. **第三方安全软件**（360 / 火绒 / 深信服 EDR 等）：在信任区 / 白名单中添加整个安装目录（如 `C:\Program Files\视频对比工具`），并检查隔离区是否误删了 `av.libs` 下的 DLL，若有则恢复。
+3. **公司管控电脑 (WDAC / AppLocker 策略)**：企业策略只允许白名单内已签名程序运行，需联系 IT 将安装目录加入白名单或为程序申请代码签名。
+
 ## 项目结构
 
 ```
