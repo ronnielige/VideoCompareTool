@@ -22,8 +22,9 @@ from pathlib import Path
 import numpy as np
 import av
 
-from PySide6.QtCore import Qt, QTimer, QElapsedTimer, Signal, QObject, QRectF, QPointF, QSettings, QSize
-from PySide6.QtGui import QImage, QPainter, QColor, QFont, QFontMetrics, QKeySequence, QShortcut, QPalette, QPixmap, QIcon, QCursor
+from PySide6.QtCore import (Qt, QTimer, QElapsedTimer, Signal, QObject, QRectF,
+                            QPointF, QSettings, QSize, QEvent, QPoint, QMimeData)
+from PySide6.QtGui import QImage, QPainter, QColor, QFont, QFontMetrics, QKeySequence, QShortcut, QPalette, QPixmap, QIcon, QCursor, QDrag
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QGridLayout, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QSlider, QFileDialog, QSizePolicy, QListWidget,
@@ -555,6 +556,7 @@ class ViewState:
 # ============================================================ 左栏视频列表
 class VideoListItemWidget(QWidget):
     removeClicked = Signal(object)
+    dragStart = Signal(object)          # 左键长按拖动手势 -> 发出本行 widget
 
     def __init__(self, path, checked=True, parent=None):
         super().__init__(parent)
@@ -566,7 +568,7 @@ class VideoListItemWidget(QWidget):
         self.checkbox = QCheckBox(self._full_name)
         self.checkbox.setChecked(checked)
         self.checkbox.setCursor(Qt.PointingHandCursor)
-        self.checkbox.setToolTip('勾选 = 参与对比分屏')
+        self.checkbox.setToolTip('勾选 = 参与对比分屏; 长按拖动可调整顺序')
         # 允许勾选框被压缩到比文字更窄: 文件名再长 ✕ 也固定在最右可见,
         # 超宽部分由 resizeEvent 中段省略号截断
         self.checkbox.setMinimumWidth(1)
@@ -574,13 +576,44 @@ class VideoListItemWidget(QWidget):
         self.setToolTip(self.path)
         self.checkbox.setToolTip(self.path + '\n\n勾选 = 参与对比分屏')
         lay.addWidget(self.checkbox, 1)
-        btn = QPushButton('✕')
-        btn.setFixedSize(20, 20)
-        btn.setStyleSheet('QPushButton{border:none;color:#888;padding:0;}'
-                          'QPushButton:hover{color:#e55;}')
-        btn.setToolTip('从列表移除该视频')
-        btn.clicked.connect(lambda: self.removeClicked.emit(self))
-        lay.addWidget(btn)
+        self.btn = QPushButton('✕')
+        self.btn.setFixedSize(20, 20)
+        self.btn.setStyleSheet('QPushButton{border:none;color:#888;padding:0;}'
+                               'QPushButton:hover{color:#e55;}')
+        self.btn.setToolTip('从列表移除该视频')
+        self.btn.clicked.connect(lambda: self.removeClicked.emit(self))
+        lay.addWidget(self.btn)
+        # 左键长按拖动: 行背景与勾选框上都支持 (✕ 按钮除外)。
+        # 行被 item widget 整个盖住, 视图收不到鼠标事件, 原生 InternalMove
+        # 拖拽从行上根本拉不起来 —— 必须在行 widget 里自己识别手势。
+        self._press_pos = None
+        self._dragging = False
+        self.installEventFilter(self)
+        self.checkbox.installEventFilter(self)
+
+    def eventFilter(self, obj, ev):
+        t = ev.type()
+        if obj in (self, self.checkbox) and t in (QEvent.MouseButtonPress,
+                                                 QEvent.MouseMove,
+                                                 QEvent.MouseButtonRelease):
+            if t == QEvent.MouseButtonPress and ev.button() == Qt.LeftButton:
+                self._press_pos = ev.position().toPoint()
+                self._dragging = False
+            elif t == QEvent.MouseMove and self._press_pos is not None \
+                    and (ev.buttons() & Qt.LeftButton) and not self._dragging:
+                d = ev.position().toPoint() - self._press_pos
+                if d.manhattanLength() >= QApplication.startDragDistance():
+                    self._press_pos = None
+                    self._dragging = True
+                    self.dragStart.emit(self)      # 拖拽接管鼠标, 勾选不会误触
+                    return True
+            elif t == QEvent.MouseButtonRelease:
+                dragging = self._dragging
+                self._press_pos = None
+                self._dragging = False
+                if dragging:
+                    return True    # 拖拽结束的 release 不下发给勾选框
+        return super().eventFilter(obj, ev)
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
@@ -593,7 +626,13 @@ class VideoListItemWidget(QWidget):
 
 
 class VideoList(QListWidget):
-    """支持拖动重排序的视频列表 (分屏顺序跟随列表顺序)。"""
+    """支持拖动重排序的视频列表 (分屏顺序跟随列表顺序)。
+
+    行被 item widget 覆盖, 原生 InternalMove 从行上拉不起来, 因此提供
+    start_row_drag 由行 widget 的左键长按手势触发 (MIME 带源行号)。
+    """
+
+    MIME = 'application/x-videolist-row'
 
     def __init__(self, win, parent=None):
         super().__init__(parent)
@@ -602,9 +641,42 @@ class VideoList(QListWidget):
         self.setDefaultDropAction(Qt.MoveAction)
         self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
 
+    def start_row_drag(self, w, _pos=None):
+        """由行 widget 左键长按手势调用: 起一个携带源行号的自定义拖拽。"""
+        if w not in self.win.videos:
+            return
+        self.setCurrentRow(self.win.videos.index(w))
+        drag = QDrag(self)
+        md = QMimeData()
+        md.setData(self.MIME, str(self.win.videos.index(w)).encode())
+        md.setText(w.path)
+        drag.setMimeData(md)
+        drag.exec(Qt.MoveAction)   # dropEvent 已在拖拽过程中完成排序登记
+
+    def dragEnterEvent(self, e):
+        if e.source() is self:
+            e.acceptProposedAction()
+        else:
+            super().dragEnterEvent(e)
+
+    def dragMoveEvent(self, e):
+        if e.source() is self:
+            e.acceptProposedAction()
+        else:
+            super().dragMoveEvent(e)
+
     def dropEvent(self, e):
+        if e.source() is not self:
+            super().dropEvent(e)
+            return
         e.accept()
-        src = self.currentRow()
+        if e.mimeData().hasFormat(self.MIME):
+            try:
+                src = int(bytes(e.mimeData().data(self.MIME)))
+            except ValueError:
+                src = self.currentRow()
+        else:
+            src = self.currentRow()   # 原生 InternalMove 拖拽兜底
         if src < 0 or src >= len(self.win.videos):
             return
         pos = e.position().toPoint()
@@ -620,8 +692,16 @@ class VideoList(QListWidget):
             dst -= 1
         if dst == src:
             return
+        # 关键: 不能在 dropEvent 里同步 clear()/重建列表 —— 此时拖拽机制
+        # 内部仍持有对本列表项的引用, 同步清空会得到空白列表并
+        # use-after-free 闪退。登记参数, 等事件循环里拖拽彻底结束再重建。
+        QTimer.singleShot(0, lambda: self._apply_reorder(src, dst))
+
+    def _apply_reorder(self, src, dst):
+        if not (0 <= src < len(self.win.videos)):
+            return
         entry = self.win.videos.pop(src)
-        self.win.videos.insert(dst, entry)
+        self.win.videos.insert(min(dst, len(self.win.videos)), entry)
         self.win.rebuild_video_list()
         self.win.rebuild_panes()
 
@@ -1661,13 +1741,7 @@ class CompareWindow(QMainWindow):
             except Exception as e:
                 self.statusBar().showMessage('无法打开 %s: %s' % (Path(p).name, e), 5000)
                 continue
-            item = QListWidgetItem()
-            item.setData(Qt.UserRole, str(p))
-            w = VideoListItemWidget(p, checked=False)
-            item.setSizeHint(QSize(1, w.sizeHint().height()))
-            # 宽度给最小值 1: 行宽自动取可视宽度, 文件名再长 ✕ 也固定在行最右
-            w.removeClicked.connect(self._remove_video_item)
-            w.checkbox.toggled.connect(lambda _c, it=item: self.on_video_checked(it))
+            item, w = self._mk_row(p)
             self.videos.append(w)
             self.video_list.addItem(item)
             self.video_list.setItemWidget(item, w)
@@ -1719,16 +1793,35 @@ class CompareWindow(QMainWindow):
         self.rebuild_panes()
 
     def rebuild_video_list(self):
-        """拖动排序后重建列表 UI (保持勾选状态)。"""
-        self.video_list.blockSignals(True)
-        self.video_list.clear()
-        for w in self.videos:
-            item = QListWidgetItem()
-            item.setData(Qt.UserRole, w.path)
-            item.setSizeHint(QSize(1, w.sizeHint().height()))   # 同 add_paths
-            self.video_list.addItem(item)
-            self.video_list.setItemWidget(item, w)
-        self.video_list.blockSignals(False)
+        """拖动排序后重建列表 UI (保持勾选状态)。
+
+        关键坑: QListWidget.clear() 会连 setItemWidget 的行 widget 一并
+        删除 (Qt 文档: "Removes all items and widgets in the view"),
+        复用旧 widget 重新 setItemWidget 等于使用已释放的 C++ 对象 ——
+        表现为列表空白 + 闪退。因此必须彻底重建全新行 widget, 旧的不再复用。
+        """
+        lst = self.video_list
+        lst.blockSignals(True)
+        states = [(w.path, w.checkbox.isChecked()) for w in self.videos]
+        lst.clear()
+        self.videos = []
+        for p, chk in states:
+            item, w = self._mk_row(p, chk)
+            self.videos.append(w)
+            lst.addItem(item)
+            lst.setItemWidget(item, w)
+        lst.blockSignals(False)
+
+    def _mk_row(self, p, checked=False):
+        """造一行 (item + 行 widget) 并接好信号, add_paths/rebuild 共用。"""
+        item = QListWidgetItem()
+        item.setData(Qt.UserRole, str(p))
+        w = VideoListItemWidget(p, checked=checked)
+        item.setSizeHint(QSize(1, w.sizeHint().height()))
+        w.removeClicked.connect(self._remove_video_item)
+        w.dragStart.connect(lambda w_: self.video_list.start_row_drag(w_))
+        w.checkbox.toggled.connect(lambda _c, it=item: self.on_video_checked(it))
+        return item, w
 
     # ---------------- 分屏重建 ----------------
     def rebuild_panes(self):
