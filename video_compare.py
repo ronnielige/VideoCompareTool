@@ -4,8 +4,8 @@
 - 左侧视频列表(可勾选/拖动排序/移除), 分屏数量随勾选实时切换 (1~9)
 - 主时钟按时间戳驱动, 并跟随最慢一路解码进度 -> 帧级同步(不同码率/编码器输出也能对齐)
 - 解码线程多线程软解 (h264 4K50 单线程 18fps -> 8 线程 95fps)
-- 滚轮缩放 / 左键拖拽平移 / 双击切换 适配窗口 <-> 100%; 顶部进度条拖动全路 seek
-- 右键单击=帧进, 左键单击=帧退; 空格=播放/暂停, <- / -> 帧步进
+- 滚轮缩放 / 左键拖拽平移 / 双击切换 适配窗口 <-> 100%; 顶部进度条单击/拖动全路 seek
+- 单击分屏无动作; 鼠标所在内容点在其他分屏画橙色准星; 空格=播放/暂停, <- / -> 帧步进
 - F11 全屏对比模式: 只留分屏, Esc 退出
 - 解码: PyAV(进程内 libav), 每路视频独立解码线程
 """
@@ -148,12 +148,13 @@ _HELP_HTML = _HELP_STYLE + '''
 <li><b>添加视频</b>：点「打开视频」按钮，或直接把视频文件 / 文件夹拖进窗口（记住上次打开的目录）。</li>
 <li><b>切换分屏</b>：勾选左侧列表实时切换分屏，最多 9 路（3×3）；添加后自动勾选前两个直接进入对比。</li>
 <li><b>同步播放</b>：所有分屏帧级时间戳对齐，解码慢时自动等最慢一路，同步优先于实时。</li>
-<li><b>帧进 / 帧退</b>：← / → 快捷键，或在画面上<b>左键单击 = 帧退、右键单击 = 帧进</b>；所有分屏等全部解码到齐后一次性同帧切换。</li>
+<li><b>帧进 / 帧退</b>：← / → 快捷键或工具栏 ⟲⟳ 按钮；所有分屏等全部解码到齐后一次性同帧切换（单击分屏画面不再步进，避免误触）。</li>
 <li><b>进度条</b>：拖动 / 点击后所有分屏跳到同一时间点。</li>
 <li><b>全屏控制条</b>：全屏模式下鼠标移到屏幕底部浮现播放 / 暂停与进度条，支持拖动 seek，移开后自动隐藏。</li>
 <li><b>AB 对比 (单屏)</b>：⇔ 按钮（恰好勾选 2 个视频时才会显示），两个视频合为一屏，拖中间分割线左右比较不同区域，滚轮 / 拖拽 / 双击同分屏。</li>
 <li><b>自动旋转</b>：带旋转元数据的视频（手机竖拍 / Rokid 眼镜等）自动转正显示，画面方向正常。</li>
 <li><b>缩放平移</b>：滚轮以鼠标为中心缩放，拖拽平移，所有分屏显示同一区域；双击在 适配 / 100% 间切换。</li>
+<li><b>跨屏准星</b>：鼠标所在分屏的内容位置，在其他分屏的相同内容点显示橙色定位准星（圆圈+十字），方便对齐比较。</li>
 <li><b>缩放徽章</b>：每个分屏右下角显示相对该路视频原生像素的缩放比例。</li>
 <li><b>实时帧率</b>：播放中每个分屏右上角显示实测显示帧率（绿色 fps 徽章，暂停/帧进时隐藏）。</li>
 <li><b>多分辨率归一</b>：分辨率不同的视频自动以最高分辨率为基准归一，画面内容区域一致。</li>
@@ -166,8 +167,6 @@ _HELP_HTML = _HELP_STYLE + '''
 <table>
 <tr><td class="k">空格</td><td>播放 / 暂停</td></tr>
 <tr><td class="k">← / →</td><td>后退 / 前进一帧（所有分屏同步）</td></tr>
-<tr><td class="k">分屏左键单击</td><td>后退一帧</td></tr>
-<tr><td class="k">分屏右键单击</td><td>前进一帧</td></tr>
 <tr><td class="k">滚轮</td><td>以鼠标为中心缩放</td></tr>
 <tr><td class="k">拖拽</td><td>平移画面</td></tr>
 <tr><td class="k">双击分屏</td><td>适配窗口 ↔ 100% 切换</td></tr>
@@ -708,14 +707,17 @@ class VideoList(QListWidget):
 
 # ============================================================ 分屏
 class VideoPane(QWidget):
-    """单分屏: 显示一帧画面, 支持缩放/平移/双击切换, 单击帧步进。"""
+    """单分屏: 显示一帧画面, 支持缩放/平移/双击适应窗口与100%切换。"""
+
+    hoverMoved = Signal(object)   # 鼠标所在虚拟坐标 (QPointF) 或 None (离开)
 
     def __init__(self, idx, view_state, step_cb, parent=None):
         super().__init__(parent)
         self.idx = idx
         self.vs = view_state
         self.vs.watchers.append(self)
-        self._step_cb = step_cb          # step_cb(+1/-1)
+        self._step_cb = step_cb          # step_cb(+1/-1) (仅工具栏/方向键使用)
+        self._hover_ref = None           # 其他分屏广播来的准星位置 (虚拟坐标)
         self.source = None
         self.meta = None
         self._status = "empty"           # empty/ready/error/eof
@@ -951,6 +953,10 @@ class VideoPane(QWidget):
 
     def mouseMoveEvent(self, ev):
         self._hover_title_tooltip(ev.position())
+        # 广播鼠标所在虚拟坐标, 其他分屏在相同内容点画准星
+        ref = self._pos_to_ref(ev.position())
+        if ref is not None:
+            self.hoverMoved.emit(ref)
         if self._press_pos is None or self._disp is None:
             return
         dx = ev.position().x() - self._press_pos.x()
@@ -985,17 +991,58 @@ class VideoPane(QWidget):
             if not tip:
                 QToolTip.hideText()
 
+    def _pos_to_ref(self, pos):
+        """widget 坐标 -> 虚拟坐标 (基准分辨率空间, 全分屏/WipePane 统一)。"""
+        rect = self._draw_rect()
+        if rect is None:
+            return None
+        _, _, _, _, zoom, cx, cy = rect
+        return QPointF(cx + (pos.x() - self.width() / 2.0) / zoom,
+                       cy + (pos.y() - self.height() / 2.0) / zoom)
+
+    def _ref_to_pos(self, ref):
+        """虚拟坐标 -> widget 坐标。"""
+        _, _, _, _, zoom, cx, cy = self._draw_rect()
+        return QPointF(self.width() / 2.0 + (ref.x() - cx) * zoom,
+                       self.height() / 2.0 + (ref.y() - cy) * zoom)
+
+    def set_hover(self, ref):
+        """接收其他分屏广播的鼠标位置 (虚拟坐标), None 表示清除。"""
+        self._hover_ref = QPointF(ref) if ref is not None else None
+        self.update()
+
+    def _draw_hover_marker(self, p):
+        """跨屏鼠标位置指示: 橙色圆圈 + 十字准星 (与图片对比工具同款)。"""
+        if self._hover_ref is None or self._disp is None:
+            return
+        pos = self._ref_to_pos(self._hover_ref)
+        # 仅当位置在本屏附近才画 (拖到视口外就没必要画)
+        if not (-30 <= pos.x() <= self.width() + 30
+                and -30 <= pos.y() <= self.height() + 30):
+            return
+        p.setRenderHint(QPainter.Antialiasing, True)
+        pen = p.pen()
+        pen.setColor(QColor(255, 110, 20))
+        pen.setWidthF(2.0)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        r = 9.0
+        p.drawEllipse(pos, r, r)
+        d = 6.0
+        p.drawLine(QPointF(pos.x() - d - 4, pos.y()), QPointF(pos.x() - d, pos.y()))
+        p.drawLine(QPointF(pos.x() + d, pos.y()), QPointF(pos.x() + d + 4, pos.y()))
+        p.drawLine(QPointF(pos.x(), pos.y() - d - 4), QPointF(pos.x(), pos.y() - d))
+        p.drawLine(QPointF(pos.x(), pos.y() + d), QPointF(pos.x(), pos.y() + d + 4))
+        p.setRenderHint(QPainter.Antialiasing, False)
+
     def leaveEvent(self, ev):
         if self.toolTip():
             self.setToolTip("")
             QToolTip.hideText()
+        self.hoverMoved.emit(None)      # 鼠标离开分屏, 清除所有准星
 
     def mouseReleaseEvent(self, ev):
-        if self._press_pos is not None and not self._moved and self._disp is not None:
-            if ev.button() == Qt.RightButton:
-                self._step_cb(+1)
-            elif ev.button() == Qt.LeftButton:
-                self._step_cb(-1)
+        # v22.16: 单击不再帧步进 (误触太多), 帧步进走工具栏按钮或左右方向键
         self._press_pos = None
         self._pan_from = None
 
@@ -1115,6 +1162,7 @@ class VideoPane(QWidget):
             p.setPen(QColor(120, 190, 255))
             p.setFont(f2)
             p.drawText(bx + 6, by + 14, txt)
+        self._draw_hover_marker(p)
 
 
 # ============================================================ 分割对比(2 视频)
@@ -1127,12 +1175,15 @@ class WipePane(QWidget):
     解码/帧缓存仍由两个隐藏的 VideoPane 负责, 本视图只做合成绘制。
     """
 
+    hoverMoved = Signal(object)   # 鼠标所在虚拟坐标 (QPointF) 或 None (离开)
+
     def __init__(self, pane_a, pane_b, view_state, step_cb, parent=None):
         super().__init__(parent)
         self.pa = pane_a
         self.pb = pane_b
         self.vs = view_state
         self._step_cb = step_cb
+        self._hover_ref = None           # 其他分屏广播来的准星位置 (虚拟坐标)
         self.vs.watchers.append(self)
         self._frac = 0.5                 # 分割线位置(0~1, 相对宽度)
         self._drag = None                # 'divider' / 'pan' / None
@@ -1251,6 +1302,7 @@ class WipePane(QWidget):
                 p.setPen(QColor(120, 230, 140))
                 p.setFont(f2)
                 p.drawText(int(fx) + 6, 39, ftxt)
+        self._draw_hover_marker(p)
 
     # ---- 交互 ----
     def wheelEvent(self, ev):
@@ -1282,6 +1334,8 @@ class WipePane(QWidget):
             self._drag = None
 
     def mouseMoveEvent(self, ev):
+        # 广播鼠标所在虚拟坐标, 其他分屏在相同内容点画准星
+        self.hoverMoved.emit(self._pos_to_ref(ev.position()))
         if self._drag == "divider":
             self._frac = clamp(ev.position().x() / max(self.width(), 1), 0.02, 0.98)
             self._moved = True
@@ -1326,12 +1380,7 @@ class WipePane(QWidget):
                 QToolTip.hideText()
 
     def mouseReleaseEvent(self, ev):
-        # 单击(非拖动、非分割线)沿用分屏习惯: 右键=帧进, 左键=帧退
-        if not self._moved and self._drag != "divider":
-            if ev.button() == Qt.RightButton:
-                self._step_cb(+1)
-            elif ev.button() == Qt.LeftButton:
-                self._step_cb(-1)
+        # v22.16: 单击不再帧步进 (误触太多), 帧步进走工具栏按钮或左右方向键
         self._drag = None
         self._pan_from = None
 
@@ -1350,6 +1399,48 @@ class WipePane(QWidget):
         if self.toolTip():
             self.setToolTip("")
             QToolTip.hideText()
+        self.hoverMoved.emit(None)      # 鼠标离开, 清除所有准星
+
+    # ---- 跨屏准星 (与 VideoPane 同一虚拟坐标系) ----
+    def _pos_to_ref(self, pos):
+        """widget 坐标 -> 虚拟坐标 (基准分辨率空间)。"""
+        _, _, _, _, zoom, cx, cy = self._rect()
+        return QPointF(cx + (pos.x() - self.width() / 2.0) / zoom,
+                       cy + (pos.y() - self.height() / 2.0) / zoom)
+
+    def _ref_to_pos(self, ref):
+        """虚拟坐标 -> widget 坐标。"""
+        _, _, _, _, zoom, cx, cy = self._rect()
+        return QPointF(self.width() / 2.0 + (ref.x() - cx) * zoom,
+                       self.height() / 2.0 + (ref.y() - cy) * zoom)
+
+    def set_hover(self, ref):
+        """接收其他分屏广播的鼠标位置 (虚拟坐标), None 表示清除。"""
+        self._hover_ref = QPointF(ref) if ref is not None else None
+        self.update()
+
+    def _draw_hover_marker(self, p):
+        """跨屏鼠标位置指示: 橙色圆圈 + 十字准星 (与图片对比工具同款)。"""
+        if self._hover_ref is None:
+            return
+        pos = self._ref_to_pos(self._hover_ref)
+        if not (-30 <= pos.x() <= self.width() + 30
+                and -30 <= pos.y() <= self.height() + 30):
+            return
+        p.setRenderHint(QPainter.Antialiasing, True)
+        pen = p.pen()
+        pen.setColor(QColor(255, 110, 20))
+        pen.setWidthF(2.0)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        r = 9.0
+        p.drawEllipse(pos, r, r)
+        d = 6.0
+        p.drawLine(QPointF(pos.x() - d - 4, pos.y()), QPointF(pos.x() - d, pos.y()))
+        p.drawLine(QPointF(pos.x() + d, pos.y()), QPointF(pos.x() + d + 4, pos.y()))
+        p.drawLine(QPointF(pos.x(), pos.y() - d - 4), QPointF(pos.x(), pos.y() - d))
+        p.drawLine(QPointF(pos.x(), pos.y() + d), QPointF(pos.x(), pos.y() + d + 4))
+        p.setRenderHint(QPainter.Antialiasing, False)
 
 
 # ============================================================ 进度条
@@ -1494,11 +1585,11 @@ class CompareWindow(QMainWindow):
         self.btn_play.clicked.connect(self.toggle_play)
         tool.addWidget(self.btn_play)
         b_prev = QPushButton('⏮ 帧')
-        b_prev.setToolTip('后退一帧 (← 或分屏左键单击)')
+        b_prev.setToolTip('后退一帧 (← 方向键)')
         b_prev.clicked.connect(lambda: self.step(-1))
         tool.addWidget(b_prev)
         b_next = QPushButton('帧 ⏭')
-        b_next.setToolTip('前进一帧 (→ 或分屏右键单击)')
+        b_next.setToolTip('前进一帧 (→ 方向键)')
         b_next.clicked.connect(lambda: self.step(+1))
         tool.addWidget(b_next)
         self.slider = SeekSlider(Qt.Horizontal)
@@ -1824,6 +1915,15 @@ class CompareWindow(QMainWindow):
         return item, w
 
     # ---------------- 分屏重建 ----------------
+    def on_hover_moved(self, ref):
+        """分屏/分割视图广播鼠标位置: 除来源外, 其他视图同内容点画准星。"""
+        src = self.sender()
+        for pane in self.panes:
+            if pane is not src:
+                pane.set_hover(ref)
+        if self._wipe_pane is not None and self._wipe_pane is not src:
+            self._wipe_pane.set_hover(ref)
+
     def rebuild_panes(self):
         self.pause()
         self._wipe_pane = None           # 旧分割视图随布局清理一并销毁
@@ -1921,15 +2021,17 @@ class CompareWindow(QMainWindow):
                 src.statusChanged.connect(self._on_source_status)
                 src.hwStarted.connect(self._on_hw_started)
                 pane.set_source(src, meta)
+                pane.hoverMoved.connect(self.on_hover_moved)
                 r, c = divmod(i, cols)
-                if split:
-                    # 分割模式: 分屏隐藏不显示, 只负责解码与帧缓存
-                    pane.hide()
-                else:
-                    self.pane_layout.addWidget(pane, r, c)
+            if split:
+                # 分割模式: 分屏隐藏不显示, 只负责解码与帧缓存
+                pane.hide()
+            else:
+                self.pane_layout.addWidget(pane, r, c)
             if split:
                 self._wipe_pane = WipePane(self.panes[0], self.panes[1],
                                            self.vs, self.step, self.pane_host)
+                self._wipe_pane.hoverMoved.connect(self.on_hover_moved)
                 self.pane_layout.addWidget(self._wipe_pane, 0, 0)
             for c in range(cols):
                 self.pane_layout.setColumnStretch(c, 1)
