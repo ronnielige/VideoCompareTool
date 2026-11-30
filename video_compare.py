@@ -156,7 +156,7 @@ _HELP_HTML = _HELP_STYLE + '''
 <li><b>实时帧率</b>：播放中每个分屏右上角显示实测显示帧率（绿色 fps 徽章，暂停/帧进时隐藏）。</li>
 <li><b>多分辨率归一</b>：分辨率不同的视频自动以最高分辨率为基准归一，画面内容区域一致。</li>
 <li><b>内存保护</b>：系统可用内存低于 500MB 时，新勾选的分屏暂不自动解码，分屏内显示提示和「强行加载」按钮，由用户决定是否加载（加载后可能卡顿）。</li>
-<li><b>解码设置</b>：工具栏 ⚙ 按钮（帮助按钮左侧）弹出浮窗，可切换<b>软解 / 自动分配 / 指定硬解后端</b>（NVDEC/QSV/AMF/D3D11VA/DXVA2）。自动分配会把各路视频分摊到不同硬解设备，降低整机 CPU 占用；分屏左上角标题实时显示本路解码方式（绿色=硬解，灰色=软解）。</li>
+<li><b>解码设置</b>：工具栏 ⚙ 按钮（帮助按钮左侧）弹出浮窗，可切换<b>软解 / 自动分配 / 指定硬解后端</b>（NVDEC/QSV/AMF/D3D11VA/DXVA2）。自动分配会把各路视频分摊到不同硬解设备，降低整机 CPU 占用；分屏左上角标题实时显示本路解码方式（绿色=硬解如 NVDEC，灰色 CPU=软解）。</li>
 <li><b>全屏对比</b>：F11 只保留分屏，F11 或 Esc 退出。</li>
 </ul>
 
@@ -977,9 +977,9 @@ class VideoPane(QWidget):
         name = self.meta["name"] if self.meta else ""
         info = ("%dx%d %.2ffps" % (self.meta["width"], self.meta["height"],
                                    self.meta["fps"])) if self.meta else ""
-        hw_txt = ("" if self._hw_backend is None else
-                  "  ·  %s" % HW_LABEL.get(self._hw_backend,
-                                           str(self._hw_backend).upper()))
+        hw_label = (HW_LABEL.get(self._hw_backend, str(self._hw_backend).upper())
+                    if self._hw_backend else 'CPU')
+        hw_txt = "  ·  %s" % hw_label
         base_txt = "%s  %s" % (name, info)
         p.fillRect(0, 0, self.width(), 24, QColor(0, 0, 0, 150))
         f = QFont(); f.setPointSize(9)
@@ -1113,9 +1113,10 @@ class WipePane(QWidget):
             name = meta["name"] if meta else ""
             info = ("%dx%d %.2ffps" % (meta["width"], meta["height"],
                                        meta["fps"])) if meta else ""
-            hw_txt = ("" if pt._hw_backend is None else
-                      "  ·  %s" % HW_LABEL.get(pt._hw_backend,
-                                               str(pt._hw_backend).upper()))
+            hw_label = (HW_LABEL.get(pt._hw_backend,
+                                     str(pt._hw_backend).upper())
+                        if pt._hw_backend else 'CPU')
+            hw_txt = "  ·  %s" % hw_label
             txt = "%s  %s%s" % (name, info, hw_txt)
             tw = fm.horizontalAdvance(txt) + 12
             if align_left:
@@ -1401,20 +1402,28 @@ class CompareWindow(QMainWindow):
         pg.end()
         self.btn_hw.setIcon(QIcon(pm_gear))
         self.btn_hw.setIconSize(QSize(18, 18))
-        self.btn_hw.setFixedSize(30, 26)
+        self.btn_hw.setFixedWidth(30)   # 高度不锁, 与左侧按钮取同一布局高度
         self.btn_hw.setToolTip('解码设置: 软解 / 自动分配硬解 / 指定硬解后端')
         self.btn_hw.setCursor(Qt.PointingHandCursor)
         self.btn_hw.clicked.connect(self._show_decode_settings)
         tool.addWidget(self.btn_hw)
         b_help = QPushButton()
         b_help.setIcon(self.style().standardIcon(QStyle.SP_MessageBoxQuestion))
-        b_help.setFixedSize(30, 26)
+        b_help.setFixedWidth(30)
         b_help.setIconSize(QSize(16, 16))
         b_help.setToolTip('使用帮助: 功能项与快捷键 (F1)')
         b_help.setCursor(Qt.PointingHandCursor)
         self.b_help = b_help
         b_help.clicked.connect(lambda: show_help_dialog(self))
         tool.addWidget(b_help)
+        # 统一工具栏按钮高度: 全部垂直 Expanding, 取同一布局高度
+        # (纯图标按钮 sizeHint 偏高, 文字按钮偏矮, 锁死任意高度都会错位)
+        for b in (self.btn_toggle_left, self.btn_play, b_prev, b_next,
+                  b_fit, b_100, self.btn_split, self.btn_fs,
+                  self.btn_hw, b_help):
+            sp = b.sizePolicy()
+            sp.setVerticalPolicy(QSizePolicy.Expanding)
+            b.setSizePolicy(sp)
         tool_widget = QFrame()
         tool_widget.setObjectName('toolBar')
         tool_widget.setLayout(tool)
