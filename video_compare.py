@@ -194,6 +194,19 @@ def open_video_meta(path):
         pass
     if dur is None and ctn.duration is not None:
         dur = ctn.duration / float(av.time_base)
+    # 流起始时间: TS 等容器起始 PTS 常非 0 (如 1.4s), MP4 一般为 0。
+    # 帧级同步用「绝对时间戳 = 原始 PTS - start_time」归一化到 0 起步,
+    # 否则 src(TS) 在主时钟 0 起步时久久不出画面, 且多路互相错位。
+    start = 0.0
+    try:
+        if st.start_time is not None:
+            start = float(st.start_time * st.time_base)
+        elif ctn.start_time is not None:
+            start = float(ctn.start_time) / float(av.time_base)
+    except Exception:
+        start = 0.0
+    if start < 0:
+        start = 0.0    # ffmpeg 用 -1 表示 start_time 未知, 视为从 0 开始
     # 旋转探测: 解码首帧读 DISPLAYMATRIX (逆时针度数)。
     # 带 rotate 元数据的视频(手机竖拍/Rokid 等)存储是横倒的,
     # 显示前需按角度旋转回来。
@@ -218,6 +231,7 @@ def open_video_meta(path):
         "width": w,
         "height": h,
         "time_base": float(st.time_base),
+        "start_time": start,        # 流起始时间(秒), 帧时间戳按此归一化
         "rotation": rotation,       # 逆时针度数(0/90/180/270), 显示前旋转
     }
     return meta
@@ -233,6 +247,9 @@ class VideoSource(QObject):
         super().__init__()
         self.idx = idx
         self.meta = meta
+        # 流起始时间(秒): 内部所有 pts 均为归一化值 (原始 PTS - start_time),
+        # seek 定位时再加回去换算成容器原始时间
+        self._t0 = float(meta.get("start_time", 0.0) or 0.0) if meta else 0.0
         self.frames = frames             # 与 VideoPane 共享的 list, 元素 (pts, ndarray)
         self.frames_lock = frames_lock
         self._cmd = queue.Queue()
@@ -338,44 +355,59 @@ class VideoSource(QObject):
         return arr
 
     def _decode_at(self, ctn, st, tb, t):
-        """seek 到 t, 返回 (pts<=t 的最后一帧 ndarray, pts)。找不到返回 (None, None)。"""
-        try:
-            ctn.seek(int(t / tb), stream=st, backward=True, any_frame=False)
-        except Exception:
-            return None, None
-        best, best_pts = None, None
-        for fr in ctn.decode(video=0):
-            pts = float(fr.pts * tb) if fr.pts is not None else 0.0
-            if pts > t + 1e-6:
-                break
-            best, best_pts = fr, pts
-        if best is None:  # 落在首帧之前
+        """seek 到归一化时间 t, 返回 (pts<=t 的最后一帧 ndarray, 归一化 pts)。
+        找不到返回 (None, None)。
+
+        TS 等容器 seek 粒度粗(按字节估算, 可向前偏 1s+), 落点可能已在目标
+        之后 -> 逐步回退重试 (0.5/1/2/4/8s), 回退到 0 仍越过则接受首帧。
+        """
+        t0 = self._t0
+        for back in (0.0, 0.5, 1.0, 2.0, 4.0, 8.0):
+            tt = t - back
+            if tt < 0.0:
+                tt = 0.0
             try:
-                ctn.seek(0, stream=st, backward=True, any_frame=False)
-                for fr in ctn.decode(video=0):
-                    best, best_pts = fr, float(fr.pts * tb)
-                    break
+                ctn.seek(int((tt + t0) / tb), stream=st,
+                         backward=True, any_frame=False)
             except Exception:
-                pass
-        if best is None:
-            return None, None
-        arr = self._rotate(np.ascontiguousarray(best.to_ndarray(format="rgb24")))
-        return arr, best_pts
+                continue
+            best, best_pts = None, None
+            for fr in ctn.decode(video=0):
+                pts = (float(fr.pts * tb) - t0
+                       if fr.pts is not None else 0.0)
+                if pts > t + 1e-6:
+                    break
+                best, best_pts = fr, pts
+            if best is not None:
+                arr = self._rotate(np.ascontiguousarray(
+                    best.to_ndarray(format="rgb24")))
+                return arr, best_pts
+            if tt <= 0.0:
+                # 已回退到起点仍越过目标 (首帧 pts > t): 接受首帧
+                try:
+                    ctn.seek(int(t0 / tb), stream=st,
+                             backward=True, any_frame=False)
+                    for fr in ctn.decode(video=0):
+                        pts = (float(fr.pts * tb) - t0
+                               if fr.pts is not None else 0.0)
+                        arr = self._rotate(np.ascontiguousarray(
+                            fr.to_ndarray(format="rgb24")))
+                        return arr, pts
+                except Exception:
+                    pass
+        return None, None
 
     def _play_from(self, ctn, st, tb, t):
-        """从 t 开始顺序解码, 持续 append 到帧缓存(带背压), 直到新命令/EOF。"""
-        try:
-            ctn.seek(int(t / tb), stream=st, backward=True, any_frame=False)
-        except Exception:
-            # 网络容器偶发 seek 失败: 重试一次; 仍失败则从当前位置继续解码,
-            # 不能静默 return——mode 停在 playing 且不产帧会导致时钟/画面冻结
-            try:
-                ctn.seek(int(t / tb), stream=st, backward=True, any_frame=False)
-            except Exception:
-                pass
-        # 丢弃起步前的遗留帧(seek 定格帧/上一段播放帧): 起步爬行帧 pts 更小,
-        # 若被遗留帧(播放点)占着消费位, 缓存腾不出, 爬行会被背压节流到极慢
+        """从归一化时间 t 开始顺序解码, 持续 append 到帧缓存(带背压), 直到新命令/EOF。"""
+        # 用 _decode_at 精确定位 (处理 TS 粗粒度 seek 的回退重试),
+        # 顺带产出 t 处的定格帧, 播放起步画面不空窗;
+        # 解码器位置随后续 ctn.decode 自然衔接 t 之后的帧
+        arr, pts = self._decode_at(ctn, st, tb, t)
         self._clear_frames()
+        if arr is not None:
+            self._decoded_pts = pts
+            self._push(pts, arr)
+            self.frameReady.emit(self.idx, pts, None)
         gen = ctn.decode(video=0)
         while self.mode == "playing":
             try:
@@ -410,7 +442,8 @@ class VideoSource(QObject):
             except Exception as e:
                 self.statusChanged.emit(self.idx, "error:%s" % e)
                 return
-            pts = float(fr.pts * tb) if fr.pts is not None else 0.0
+            pts = (float(fr.pts * tb) - self._t0
+                   if fr.pts is not None else 0.0)
             arr = self._rotate(np.ascontiguousarray(fr.to_ndarray(format="rgb24")))
             self._decoded_pts = pts
             self._push(pts, arr)
