@@ -367,48 +367,97 @@ class VideoSource(QObject):
                     continue
                 if kind == "stop":
                     break
-                if kind == "seek":
-                    # 命令合并: 拖进度条时队列里可能积压多个 seek, 只执行最新的。
-                    # 非 seek 命令(如 play)不能丢弃, 暂存后按序放回——
-                    # 否则 seek 期间到达的播放请求会被吞掉, 播不动
-                    arg, gen = arg
-                    deferred = []
-                    while True:
-                        try:
-                            kind2, arg2 = self._cmd.get_nowait()
-                        except queue.Empty:
-                            break
-                        if kind2 == "stop":
-                            return
-                        if kind2 == "seek":
-                            arg, gen = arg2
-                        else:
-                            deferred.append((kind2, arg2))
-                    for d in deferred:
-                        self._cmd.put(d)
-                    arr, pts = self._decode_at(ctn, st, tb, arg)
-                    if arr is not None:
-                        self._decoded_pts = pts
-                        self._push(pts, arr)
-                        self.frameReady.emit(self.idx, pts, gen)
-                        # seek 期间 UI 可能已下发播放请求(mode=playing),
-                        # 不能覆盖: 否则随后的 play 命令到达时循环立即退出,
-                        # 播放请求被吞 -> seek 后按空格播不动
-                        if self.mode != "playing":
-                            self.mode = "idle"
-                    else:
-                        self.mode = "eof"
-                        self.statusChanged.emit(self.idx, "eof")
-                elif kind == "play":
-                    self._play_from(ctn, st, tb, arg)
-                    if self.mode == "playing":
-                        self.mode = "eof"
-                        self.statusChanged.emit(self.idx, "eof")
+                try:
+                    if kind == "seek":
+                        self._do_seek_cmd(ctn, st, tb, arg)
+                    elif kind == "play":
+                        self._do_play_cmd(ctn, st, tb, arg)
+                except Exception as e:
+                    # 解码阶段异常兜底 (探测只是弱探测: 硬解容器可能打开成功
+                    # 但实际解码不支持该编码/规格, PyAV 在 decode 时抛错)。
+                    # 不兜底的话线程直接死亡 -> 分屏永久黑屏且无任何提示,
+                    # 表现为"多路只有个别分屏有画面, 其他全黑"。
+                    # 硬解时换软解重开容器重试一次; 软解仍失败才报错置黑屏为错误提示。
+                    if hw_used is not None:
+                        reopened = self._reopen_sw(ctn)
+                        if reopened is not None:
+                            ctn, st, tb = reopened
+                            hw_used = None
+                            self.hwStarted.emit(self.idx, None)   # 徽章回软解
+                            try:
+                                if kind == "seek":
+                                    self._do_seek_cmd(ctn, st, tb, arg)
+                                else:
+                                    self._do_play_cmd(ctn, st, tb, arg)
+                                continue
+                            except Exception as e2:
+                                e = e2
+                    self.mode = "idle"
+                    self.statusChanged.emit(self.idx, "error:解码失败: %s" % e)
         finally:
             try:
                 ctn.close()
             except Exception:
                 pass
+
+    def _reopen_sw(self, old_ctn):
+        """硬解开成功但解码失败时: 关掉旧容器换软解重开。失败返回 None。"""
+        try:
+            old_ctn.close()
+        except Exception:
+            pass
+        try:
+            ctn = av.open(self.meta["path"])
+            st = ctn.streams.video[0]
+            cc = st.codec_context
+            cc.thread_count = DECODE_THREADS
+            if DECODE_THREADS > 1:
+                cc.thread_type = av.codec.context.ThreadType.FRAME
+            return ctn, st, float(st.time_base)
+        except Exception:
+            return None
+
+    def _do_seek_cmd(self, ctn, st, tb, arg):
+        """执行 seek 命令 (含命令合并; 解码异常由 _run 统一兜底)。"""
+        # 命令合并: 拖进度条时队列里可能积压多个 seek, 只执行最新的。
+        # 非 seek 命令(如 play)不能丢弃, 暂存后按序放回——
+        # 否则 seek 期间到达的播放请求会被吞掉, 播不动
+        arg, gen = arg
+        deferred = []
+        while True:
+            try:
+                kind2, arg2 = self._cmd.get_nowait()
+            except queue.Empty:
+                break
+            if kind2 == "stop":
+                self._cmd.put(("stop", None))   # 还给主循环结束线程
+                break
+            if kind2 == "seek":
+                arg, gen = arg2
+            else:
+                deferred.append((kind2, arg2))
+        for d in deferred:
+            self._cmd.put(d)
+        arr, pts = self._decode_at(ctn, st, tb, arg)
+        if arr is not None:
+            self._decoded_pts = pts
+            self._push(pts, arr)
+            self.frameReady.emit(self.idx, pts, gen)
+            # seek 期间 UI 可能已下发播放请求(mode=playing),
+            # 不能覆盖: 否则随后的 play 命令到达时循环立即退出,
+            # 播放请求被吞 -> seek 后按空格播不动
+            if self.mode != "playing":
+                self.mode = "idle"
+        else:
+            self.mode = "eof"
+            self.statusChanged.emit(self.idx, "eof")
+
+    def _do_play_cmd(self, ctn, st, tb, arg):
+        """执行播放命令 (解码异常由 _run 统一兜底)。"""
+        self._play_from(ctn, st, tb, arg)
+        if self.mode == "playing":
+            self.mode = "eof"
+            self.statusChanged.emit(self.idx, "eof")
 
     def _rotate(self, arr):
         """按元数据旋转角(逆时针度数)转正画面。np.rot90 逆时针 k=1 对应 90°。"""
@@ -461,58 +510,70 @@ class VideoSource(QObject):
         return None, None
 
     def _play_from(self, ctn, st, tb, t):
-        """从归一化时间 t 开始顺序解码, 持续 append 到帧缓存(带背压), 直到新命令/EOF。"""
-        # 用 _decode_at 精确定位 (处理 TS 粗粒度 seek 的回退重试),
-        # 顺带产出 t 处的定格帧, 播放起步画面不空窗;
-        # 解码器位置随后续 ctn.decode 自然衔接 t 之后的帧
-        arr, pts = self._decode_at(ctn, st, tb, t)
-        self._clear_frames()
-        if arr is not None:
-            self._decoded_pts = pts
-            self._push(pts, arr)
-            self.frameReady.emit(self.idx, pts, None)
-        gen = ctn.decode(video=0)
-        while self.mode == "playing":
-            try:
-                kind, arg = self._cmd.get_nowait()
-            except queue.Empty:
-                kind = None
-            if kind == "stop":
-                self.mode = "idle"
+        """从归一化时间 t 开始顺序解码, 持续 append 到帧缓存(带背压), 直到新命令/EOF。
+
+        收到新的 play 命令时重新定位到新起点 (外层循环重跑) ——
+        入/出点循环回绕时 UI 在同一事件轮次内 pause->play, mode 翻回
+        playing 前线程可能仍在旧 _play_from 里; 若用 continue 吞掉请求,
+        会继续从出点附近解码, 而滑块已回到入点按实时前进 (进度对不上)。
+        解码异常不在此捕获, 上抛 _run 统一做硬解->软解兜底。
+        """
+        while True:
+            # 用 _decode_at 精确定位 (处理 TS 粗粒度 seek 的回退重试),
+            # 顺带产出 t 处的定格帧, 播放起步画面不空窗;
+            # 解码器位置随后续 ctn.decode 自然衔接 t 之后的帧
+            arr, pts = self._decode_at(ctn, st, tb, t)
+            self._clear_frames()
+            if arr is not None:
+                self._decoded_pts = pts
+                self._push(pts, arr)
+                self.frameReady.emit(self.idx, pts, None)
+            gen = ctn.decode(video=0)
+            restart = False
+            while self.mode == "playing":
+                try:
+                    kind, arg = self._cmd.get_nowait()
+                except queue.Empty:
+                    kind = None
+                if kind == "stop":
+                    self.mode = "idle"
+                    return
+                if kind == "seek":
+                    self.mode = "seeking"
+                    st_t, st_gen = arg
+                    arr, pts = self._decode_at(ctn, st, tb, st_t)
+                    if arr is not None:
+                        self._decoded_pts = pts
+                        self._push(pts, arr)
+                        self.frameReady.emit(self.idx, pts, st_gen)
+                        # 同 _do_seek_cmd: UI 可能在 seek 期间下发了新的播放
+                        # 请求, 不覆盖 mode=playing (seek 后的帧由 display_at
+                        # 自然显示)
+                        if self.mode != "playing":
+                            self.mode = "idle"
+                    else:
+                        self.mode = "eof"
+                        self.statusChanged.emit(self.idx, "eof")
+                    return
+                if kind == "play":
+                    # 新的播放请求(循环回绕/重新起播): 重新定位到新起点
+                    t = arg
+                    restart = True
+                    break
+                try:
+                    fr = next(gen)
+                except StopIteration:
+                    return  # EOF
+                pts = (float(fr.pts * tb) - self._t0
+                       if fr.pts is not None else 0.0)
+                arr = self._rotate(np.ascontiguousarray(fr.to_ndarray(format="rgb24")))
+                self._decoded_pts = pts
+                self._push(pts, arr)
+                # 背压: 缓存满时等 UI 消费
+                while self.mode == "playing" and len(self.frames) >= FRAME_CACHE:
+                    time.sleep(0.004)
+            if not restart:
                 return
-            if kind == "seek":
-                self.mode = "seeking"
-                st_t, st_gen = arg
-                arr, pts = self._decode_at(ctn, st, tb, st_t)
-                if arr is not None:
-                    self._decoded_pts = pts
-                    self._push(pts, arr)
-                    self.frameReady.emit(self.idx, pts, st_gen)
-                    # 同 _run.seek: UI 可能在 seek 期间下发了新的播放请求,
-                    # 不覆盖 mode=playing (seek 后的帧由 display_at 自然显示)
-                    if self.mode != "playing":
-                        self.mode = "idle"
-                else:
-                    self.mode = "eof"
-                    self.statusChanged.emit(self.idx, "eof")
-                return
-            if kind == "play":
-                continue
-            try:
-                fr = next(gen)
-            except StopIteration:
-                return  # EOF
-            except Exception as e:
-                self.statusChanged.emit(self.idx, "error:%s" % e)
-                return
-            pts = (float(fr.pts * tb) - self._t0
-                   if fr.pts is not None else 0.0)
-            arr = self._rotate(np.ascontiguousarray(fr.to_ndarray(format="rgb24")))
-            self._decoded_pts = pts
-            self._push(pts, arr)
-            # 背压: 缓存满时等 UI 消费
-            while self.mode == "playing" and len(self.frames) >= FRAME_CACHE:
-                time.sleep(0.004)
 
     def _push(self, pts, arr):
         with self.frames_lock:
