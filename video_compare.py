@@ -37,6 +37,7 @@ from PySide6.QtWidgets import (
 
 APP_NAME = "视频对比工具"
 APP_VERSION = "1.0.0.1"     # 重大更新后由用户指定升级
+TOOL_BUILD = "v22.18"       # 内部迭代号: 显示在窗口标题, 便于确认安装的是新构建
 MAX_PANES = 9
 LOW_MEM_THRESHOLD_MB = 500   # 系统可用内存低于此值时新分屏暂不自动加载(等用户强行加载)
 FRAME_CACHE = 3          # 每路帧缓存上限(播放时解码线程领先上限)
@@ -1782,7 +1783,7 @@ class SeekSlider(QSlider):
 class CompareWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(APP_NAME)
+        self.setWindowTitle('%s (%s)' % (APP_NAME, TOOL_BUILD))
         self.setWindowIcon(app_icon())   # 标题栏/任务栏窗口图标
         # 窗口尺寸自适应屏幕: 默认 1500x900, 但不超过屏幕可用区域的 92%
         # (高 DPI 缩放/小屏下 900 逻辑高度会把下边缘顶出屏幕外)
