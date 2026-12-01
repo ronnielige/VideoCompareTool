@@ -1904,6 +1904,32 @@ class SeekSlider(QSlider):
 
 
 # ============================================================ 主窗口
+class FadeOverlay(QWidget):
+    """全屏切换暗场转场遮罩: 淡入到不透明后切换窗口状态, 再淡出。
+
+    用 QPropertyAnimation 驱动 alpha 伪属性, paintEvent 画带 alpha 的深色矩形,
+    不用 QGraphicsOpacityEffect (对 QMainWindow 子控件渲染不稳)。"""
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)  # 不拦鼠标操作
+        self._alpha = 0.0
+
+    def getAlpha(self):
+        return self._alpha
+
+    def setAlpha(self, value):
+        value = max(0.0, min(1.0, float(value)))
+        if value == self._alpha:
+            return
+        self._alpha = value
+        self.update()
+
+    alpha = Property(float, getAlpha, setAlpha)
+
+    def paintEvent(self, event):
+        QPainter(self).fillRect(self.rect(), QColor(9, 9, 12, int(255 * self._alpha)))
+
+
 class CompareWindow(QMainWindow):
     # QSplitter 的 sizes() 不能直接动画, 用伪属性驱动每帧 setSizes()
     def _left_width_get(self):
@@ -2183,6 +2209,20 @@ class CompareWindow(QMainWindow):
         self._fs_poll = QTimer(self)         # 全屏时轮询鼠标位置(底部区浮现)
         self._fs_poll.setInterval(120)
         self._fs_poll.timeout.connect(self._fs_poll_cursor)
+
+        # 全屏切换暗场转场: 淡入->切窗口状态->淡出, 掩盖瞬间几何跳变
+        self._fs_overlay = FadeOverlay(self)
+        self._fs_overlay.hide()
+        self._fs_fade_in = QPropertyAnimation(self._fs_overlay, b'alpha')
+        self._fs_fade_in.setDuration(170)
+        self._fs_fade_in.setEasingCurve(QEasingCurve.InQuad)
+        self._fs_fade_in.finished.connect(self._on_fs_enter_peak)
+        self._fs_fade_out = QPropertyAnimation(self._fs_overlay, b'alpha')
+        self._fs_fade_out.setDuration(240)
+        self._fs_fade_out.setEasingCurve(QEasingCurve.OutCubic)
+        self._fs_fade_out.finished.connect(self._on_fs_fade_done)
+        self._fs_transitioning = False
+        self._fs_pending = None              # 'enter' / 'exit': 淡入峰值后要执行的动作
 
         # 帧栅栏(seek 同步渲染): seek 后等所有路出帧, 再统一绘制,
         # 避免各分屏因解码快慢不同先后切换画面(割裂感)。
@@ -3071,7 +3111,26 @@ class CompareWindow(QMainWindow):
             self.toggle_fullscreen_mode()
 
     def toggle_fullscreen_mode(self):
-        if not self._fs_mode:
+        """全屏切换: 暗场淡入 -> 切换窗口状态 -> 淡出, 顺滑无跳变。"""
+        # 动画进行中忽略重复触发(F11 连按/按钮连点), 避免状态错乱
+        if self._fs_transitioning:
+            return
+        self._fs_pending = 'exit' if self._fs_mode else 'enter'
+        self._fs_transitioning = True
+        # 遮罩铺满当前窗口并置顶, 从全透明开始淡入
+        ov = self._fs_overlay
+        ov.setGeometry(self.rect())
+        ov.raise_()
+        ov.setAlpha(0.0)
+        ov.show()
+        self._fs_fade_in.setStartValue(0.0)
+        self._fs_fade_in.setEndValue(1.0)
+        self._fs_fade_in.start()
+
+    def _on_fs_enter_peak(self):
+        """淡入到全黑: 此刻切换窗口状态(跳变被遮罩盖住), 然后淡出。"""
+        ov = self._fs_overlay
+        if self._fs_pending == 'enter':
             self._fs_prev_left = self.left_panel.isVisible()
             self.left_panel.setVisible(False)
             self.tool_bar_widget.setVisible(False)
@@ -3080,20 +3139,28 @@ class CompareWindow(QMainWindow):
             self.btn_fs.setText('⛶')
             self._fs_mode = True
             self._fs_poll.start()
-        else:
-            self._exit_fullscreen_mode()
+        elif self._fs_pending == 'exit':
+            self._fs_poll.stop()
+            self._fs_bar_timer.stop()
+            self._fs_bar.hide()
+            self.showNormal()
+            self.tool_bar_widget.setVisible(True)
+            self.statusBar().setVisible(True)
+            if self._fs_prev_left is not None:
+                self.left_panel.setVisible(self._fs_prev_left)
+            self.btn_fs.setText('⛶')
+            self._fs_mode = False
+        # 全屏/普通几何不同, 遮罩重铺满新窗口后再淡出
+        ov.setGeometry(self.rect())
+        ov.raise_()
+        self._fs_fade_out.setStartValue(1.0)
+        self._fs_fade_out.setEndValue(0.0)
+        self._fs_fade_out.start()
 
-    def _exit_fullscreen_mode(self):
-        self._fs_poll.stop()
-        self._fs_bar_timer.stop()
-        self._fs_bar.hide()
-        self.showNormal()
-        self.tool_bar_widget.setVisible(True)
-        self.statusBar().setVisible(True)
-        if self._fs_prev_left is not None:
-            self.left_panel.setVisible(self._fs_prev_left)
-        self.btn_fs.setText('⛶')
-        self._fs_mode = False
+    def _on_fs_fade_done(self):
+        self._fs_overlay.hide()
+        self._fs_transitioning = False
+        self._fs_pending = None
 
     # ---------------- 全屏悬浮控制条 ----------------
     def _fs_poll_cursor(self):
@@ -3127,6 +3194,13 @@ class CompareWindow(QMainWindow):
             self._fs_bar_timer.start()
         else:
             self._fs_bar.hide()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        # 全屏切换会改变窗口几何, 转场中让遮罩始终铺满(避免边角露出跳变)
+        ov = getattr(self, '_fs_overlay', None)
+        if ov is not None and ov.isVisible():
+            ov.setGeometry(self.rect())
 
     def _on_left_anim_finished(self):
         """收起动画结束后真正隐藏左栏; 展开时恢复原尺寸策略并记住宽度。"""

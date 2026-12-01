@@ -33,9 +33,20 @@ while time.time() - t0 < 15:
     time.sleep(0.02)
 assert win.panes[0]._disp is not None, "首帧未显示"
 
+def wait_fs_transition(timeout=3.0):
+    """等待暗场转场(淡入->切状态->淡出)结束。"""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        app.processEvents()
+        if not win._fs_transitioning:
+            return True
+        time.sleep(0.01)
+    return False
+
+
 # ---------- 1. 进入全屏, 悬浮条初始隐藏 ----------
 win.toggle_fullscreen_mode()
-app.processEvents()
+assert wait_fs_transition(), "进入全屏转场未完成"
 assert win._fs_mode
 assert not win._fs_bar.isVisible(), "进入全屏时悬浮条应隐藏"
 print("1. 进入全屏悬浮条隐藏 OK")
@@ -107,7 +118,7 @@ print("6. 停留底部保持显示 OK")
 
 # ---------- 7. 退出全屏清理 ----------
 win.toggle_fullscreen_mode()
-app.processEvents()
+assert wait_fs_transition(), "退出全屏转场未完成"
 assert not win._fs_mode and not win._fs_bar.isVisible()
 assert not win._fs_poll.isActive()
 print("7. 退出全屏清理 OK")
