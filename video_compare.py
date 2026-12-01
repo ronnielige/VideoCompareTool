@@ -159,7 +159,7 @@ _HELP_HTML = _HELP_STYLE + '''
 <li><b>缩放平移</b>：滚轮以鼠标为中心缩放，拖拽平移，所有分屏显示同一区域；双击在 适配 / 100% 间切换。</li>
 <li><b>跨屏准星</b>：鼠标所在分屏的内容位置，在其他分屏的相同内容点显示橙色定位准星（圆圈+十字），方便对齐比较。</li>
 <li><b>缩放徽章</b>：每个分屏右下角显示相对该路视频原生像素的缩放比例。</li>
-<li><b>实时帧率 / 码率</b>：播放中每个分屏右上角显示实测显示帧率（绿色 fps）与实时码率（青色 kbps 徽章），按最近 1 秒视频时间内的 packet 字节数统计，暂停/帧进时隐藏。</li>
+<li><b>实时帧率 / 码率</b>：播放中每个分屏右上角显示实测显示帧率（绿色 fps）与实时码率（青色 kbps 徽章），按最近 1 秒视频时间内的 packet 字节数统计、每秒更新一次，暂停/帧进时隐藏。</li>
 <li><b>多分辨率归一</b>：分辨率不同的视频自动以最高分辨率为基准归一，画面内容区域一致。</li>
 <li><b>内存保护</b>：系统可用内存低于 500MB 时，新勾选的分屏暂不自动解码，分屏内显示提示和「强行加载」按钮，由用户决定是否加载（加载后可能卡顿）。</li>
 <li><b>解码设置</b>：工具栏 ⚙ 按钮（帮助按钮左侧）弹出浮窗，可切换<b>软解 / 自动分配 / 指定硬解后端</b>（NVDEC/QSV/AMF/D3D11VA/DXVA2）。自动分配会把各路视频分摊到不同硬解设备，降低整机 CPU 占用；分屏左上角标题实时显示本路解码方式（绿色=硬解如 NVDEC，灰色 CPU=软解）。</li>
@@ -302,6 +302,10 @@ class VideoSource(QObject):
         # wall clock 统计, 预解码领先/背压等待都不会让码率虚高虚低。
         self._bitrate_log = deque()
         self._bitrate_lock = threading.Lock()
+        # 码率节流: 按视频时间整秒分桶缓存。paintEvent 每帧都会问码率,
+        # 但每秒只需统计一次窗口 (约 fps 帧的 bits), 同秒内直接回缓存。
+        self._br_bucket = -1
+        self._br_cache = None
         self._thread.start()
 
     # ---------- UI 调用的接口 ----------
@@ -334,6 +338,8 @@ class VideoSource(QObject):
     def _clear_bitrate(self):
         with self._bitrate_lock:
             self._bitrate_log.clear()
+            self._br_bucket = -1
+            self._br_cache = None
 
     def _note_packets(self, packets, t_end):
         """记录一批 packet 的 (pts, size); pts 归一化到与显示帧同一时间轴。
@@ -358,24 +364,31 @@ class VideoSource(QObject):
         按 PTS 窗口 [playhead-1, playhead] 累加 packet 字节, 再按实际
         时间跨度归一到 1s。这样解码领先/卡顿都不影响, 反应的是视频本身
         在这一秒的码率。
+
+        节流: UI 每帧都会调用, 但结果按视频时间整秒缓存 —— 同一秒内
+        直接返回上次算出的值, 跨秒才重新统计窗口 (约 fps 帧的 bits)。
         """
         if playhead is None:
             return None
+        bucket = int(playhead)      # 视频时间整秒边界
         with self._bitrate_lock:
+            if bucket == self._br_bucket and self._br_cache is not None:
+                return self._br_cache
             items = list(self._bitrate_log)
-        if len(items) < 2:
-            return None
-        lo = playhead - 1.0
-        sel = [(p, s) for p, s in items if lo <= p <= playhead + 1e-6]
-        if len(sel) < 2:
-            return None
-        span = max(p for p, _ in sel) - min(p for p, _ in sel)
-        if span < 0.25:
-            return None
-        total = sum(s for _, s in sel)
-        if total <= 0:
-            return None
-        return int(total * 8 / span / 1000.0 + 0.5)
+        value = None
+        if len(items) >= 2:
+            lo = playhead - 1.0
+            sel = [(p, s) for p, s in items if lo <= p <= playhead + 1e-6]
+            if len(sel) >= 2:
+                span = max(p for p, _ in sel) - min(p for p, _ in sel)
+                if span >= 0.25:
+                    total = sum(s for _, s in sel)
+                    if total > 0:
+                        value = int(total * 8 / span / 1000.0 + 0.5)
+        with self._bitrate_lock:
+            self._br_bucket = bucket
+            self._br_cache = value
+        return value
 
     # ---------- 解码线程 ----------
     def _run(self):

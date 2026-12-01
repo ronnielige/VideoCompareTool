@@ -100,4 +100,24 @@ pane = vc.VideoPane(0, vc.ViewState(), lambda d: None, None)
 assert pane.measured_bitrate() is None
 print("6. 无源分屏安全 OK")
 
+# ---- 7. 码率按视频时间整秒缓存: 同秒返回缓存, 跨秒重算, seek 清空 ----
+src4 = vc.VideoSource(4, {'duration': 10.0, 'start_time': 0.0}, [], threading.Lock())
+pk = []
+for sec in range(4):
+    for k in range(10):
+        pk.append((sec + k * 0.1, 1000 * (2 ** sec)))
+src4._note_packets(pk, 3.9)
+b1 = src4.measured_bitrate(2.0)
+assert b1 is not None
+src4._note_packets([(2.5, 500000)], 2.5)   # 若真重算, 结果必变
+b2 = src4.measured_bitrate(2.5)
+assert b2 == b1, "同一秒内应返回缓存值, 不重复计算"
+b3 = src4.measured_bitrate(3.0)
+assert b3 is not None and b3 != b1, "跨秒应重新统计"
+assert src4.measured_bitrate(3.5) == b3, "跨秒后同秒内仍走缓存"
+src4.request_seek(1.0)
+assert src4._br_bucket == -1 and src4._br_cache is None, "seek 应清空缓存"
+src4.stop()
+print("7. 每秒节流缓存 OK (同秒缓存/跨秒重算/seek 清空)")
+
 print("ALL PASS")
