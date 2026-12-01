@@ -38,7 +38,7 @@ from PySide6.QtWidgets import (
 _THEME_PARENT = str(Path(__file__).resolve().parent.parent)
 if _THEME_PARENT not in sys.path:
     sys.path.insert(0, _THEME_PARENT)
-from ui_theme import ThemeController, build_qss, load_theme
+from ui_theme import ThemeController, build_qss, load_theme, transport_icon, get_colors
 
 APP_NAME = "视频对比工具"
 APP_VERSION = "1.0.0.2"     # 重大更新后由用户指定升级
@@ -1878,19 +1878,38 @@ class CompareWindow(QMainWindow):
         self.btn_toggle_left.setToolTip('隐藏/显示左侧视频列表')
         self.btn_toggle_left.clicked.connect(self.toggle_left_panel)
         tool.addWidget(self.btn_toggle_left)
-        self.btn_play = QPushButton('▶ 播放')
+        # 播放控制: 纯图标按钮, 文字去掉(快捷键说明移到 tooltip)
+        c = get_colors()
+        self._ic_play = transport_icon('play', '#ffffff')   # 蓝底白图标
+        self._ic_pause = transport_icon('pause', '#ffffff')
+        self.btn_play = QPushButton()
         self.btn_play.setObjectName('btnPlay')
+        self.btn_play.setIcon(self._ic_play)
+        self.btn_play.setIconSize(QSize(18, 18))
+        self.btn_play.setFixedWidth(38)
+        self.btn_play.setCursor(Qt.PointingHandCursor)
         self.btn_play.setToolTip('播放/暂停 (空格)')
         self.btn_play.clicked.connect(self.toggle_play)
         tool.addWidget(self.btn_play)
-        b_prev = QPushButton('⏮ 帧')
+        b_prev = QPushButton()
+        b_prev.setObjectName('btnPrevFrame')
+        b_prev.setIcon(transport_icon('prev', c['text_2']))
+        b_prev.setIconSize(QSize(18, 18))
+        b_prev.setFixedWidth(34)
+        b_prev.setCursor(Qt.PointingHandCursor)
         b_prev.setToolTip('后退一帧 (← 方向键)')
         b_prev.clicked.connect(lambda: self.step(-1))
         tool.addWidget(b_prev)
-        b_next = QPushButton('帧 ⏭')
+        b_next = QPushButton()
+        b_next.setObjectName('btnNextFrame')
+        b_next.setIcon(transport_icon('next', c['text_2']))
+        b_next.setIconSize(QSize(18, 18))
+        b_next.setFixedWidth(34)
+        b_next.setCursor(Qt.PointingHandCursor)
         b_next.setToolTip('前进一帧 (→ 方向键)')
         b_next.clicked.connect(lambda: self.step(+1))
         tool.addWidget(b_next)
+        self._btn_prev, self._btn_next = b_prev, b_next
         self.slider = SeekSlider(Qt.Horizontal)
         self.slider.win = self
         self.slider.setRange(0, 0)
@@ -1902,14 +1921,7 @@ class CompareWindow(QMainWindow):
         self.time_label = QLabel('00:00.000 / 00:00.000')
         self.time_label.setObjectName('timeLabel')
         tool.addWidget(self.time_label)
-        b_fit = QPushButton('适配 (F)')
-        b_fit.setToolTip('整帧居中显示 (快捷键 F)\n双击分屏同样可在 适配/100% 间切换')
-        b_fit.clicked.connect(self.vs.set_fit)
-        tool.addWidget(b_fit)
-        b_100 = QPushButton('100% (1)')
-        b_100.setToolTip('1:1 像素显示 (快捷键 1)')
-        b_100.clicked.connect(self.apply_100)
-        tool.addWidget(b_100)
+        # 适配(F) / 100%(1) 按钮已移除, 快捷键 F / 1 与双击分屏切换仍可用
         self.btn_split = QPushButton('⇔ AB 对比')
         self.btn_split.setCheckable(True)
         # 仅恰好勾选 2 个视频时显示(其他时候隐藏), rebuild_panes 维护
@@ -1957,11 +1969,13 @@ class CompareWindow(QMainWindow):
         # 浅色/深色主题切换按钮 (共享主题模块提供图标与记忆)
         self.btn_theme = self.theme_ctl.make_button(self)
         tool.addWidget(self.btn_theme)
+        # 主题切换后重画帧步进图标(QSS color 管不到 button icon)
+        self.theme_ctl.on_change(self._on_transport_theme)
         # 统一工具栏按钮高度: 全部垂直 Expanding, 取同一布局高度
         # (纯图标按钮 sizeHint 偏高, 文字按钮偏矮, 锁死任意高度都会错位)
         for b in (self.btn_toggle_left, self.btn_play, b_prev, b_next,
-                  b_fit, b_100, self.btn_split, self.btn_fs,
-                  self.btn_hw, b_help, self.btn_theme):
+                  self.btn_split, self.btn_fs, self.btn_hw, b_help,
+                  self.btn_theme):
             sp = b.sizePolicy()
             sp.setVerticalPolicy(QSizePolicy.Expanding)
             b.setSizePolicy(sp)
@@ -2634,6 +2648,12 @@ class CompareWindow(QMainWindow):
         if self._wipe_pane is not None:
             self._wipe_pane.repaint()
 
+    def _on_transport_theme(self, theme):
+        """主题切换后重画帧步进图标, 保持与按钮文字色一致。"""
+        fg = get_colors()['text_2']
+        self._btn_prev.setIcon(transport_icon('prev', fg))
+        self._btn_next.setIcon(transport_icon('next', fg))
+
     def toggle_play(self):
         if self.playing:
             self.pause()
@@ -2651,7 +2671,7 @@ class CompareWindow(QMainWindow):
                 self._loop_in <= self._clock_t < self._loop_out):
             self._clock_t = self._loop_in
         self.playing = True
-        self.btn_play.setText('⏸ 暂停')
+        self.btn_play.setIcon(self._ic_pause)
         self.btn_play_fs.setText('⏸')
         self._t0 = self._clock_t
         self._elapsed.restart()
@@ -2670,7 +2690,7 @@ class CompareWindow(QMainWindow):
         if not self.playing:
             return
         self.playing = False
-        self.btn_play.setText('▶ 播放')
+        self.btn_play.setIcon(self._ic_play)
         self.btn_play_fs.setText('▶')
         self._tick.stop()
         for p, m in self._active_panes():

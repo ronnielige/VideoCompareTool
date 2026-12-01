@@ -111,6 +111,7 @@ python test_step_sync.py          # 帧步进同步 / 连点不丢帧
 python test_play_after_seek.py    # seek / 帧进后播放正常
 python test_fps_badge.py          # 实时帧率徽章
 python test_ui_toolbar.py         # 工具栏与默认勾选
+python test_toolbar_icons.py      # 播放/帧步进纯图标, 缩放按钮移除后 F/1 快捷键仍在
 python test_rotation_and_ui.py    # 路径悬浮 / 旋转视频 / AB 按钮
 python test_help.py               # 帮助按钮与内容
 python test_installer_done.py     # 安装器「完成」行为
