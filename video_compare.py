@@ -24,7 +24,8 @@ import av
 
 from PySide6.QtCore import (Qt, QTimer, QElapsedTimer, Signal, QObject, QRectF,
                             QPointF, QSettings, QSize, QEvent, QRect,
-                            QMimeData)
+                            QMimeData, QPropertyAnimation, QEasingCurve,
+                            Property)
 from PySide6.QtGui import QImage, QPainter, QColor, QFont, QFontMetrics, QKeySequence, QShortcut, QPalette, QPixmap, QIcon, QCursor, QDrag
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QGridLayout, QVBoxLayout, QHBoxLayout,
@@ -1904,6 +1905,25 @@ class SeekSlider(QSlider):
 
 # ============================================================ 主窗口
 class CompareWindow(QMainWindow):
+    # QSplitter 的 sizes() 不能直接动画, 用伪属性驱动每帧 setSizes()
+    def _left_width_get(self):
+        return int(getattr(self, '_left_anim_w', 0))
+
+    def _left_width_set(self, w):
+        w = int(w)
+        self._left_anim_w = w
+        total = self.splitter.width()
+        if total <= 0:
+            return
+        # QSplitter 会卡在左栏 minimumSizeHint(~362px), 动画期间临时
+        # 放宽为 Ignored, 让 0~362 的中间宽度也能生效
+        if self.left_panel.sizePolicy().horizontalPolicy() != QSizePolicy.Policy.Ignored:
+            self.left_panel.setSizePolicy(QSizePolicy.Policy.Ignored,
+                                          QSizePolicy.Policy.Preferred)
+        self.splitter.setSizes([w, max(0, total - w)])
+
+    _leftPanelWidth = Property(int, _left_width_get, _left_width_set)
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle('%s v%s' % (APP_NAME, APP_VERSION))
@@ -1946,10 +1966,20 @@ class CompareWindow(QMainWindow):
 
         splitter = QSplitter(Qt.Horizontal)
         self.setCentralWidget(splitter)
+        # 左栏显隐动画: 记住展开宽度, 用伪属性动画驱动 QSplitter.sizes()
+        self.splitter = splitter
+        self._left_anim_w = 0
+        self._left_width_saved = 0
+        self._left_want_visible = True
+        self._left_anim = QPropertyAnimation(self, b'_leftPanelWidth')
+        self._left_anim.setDuration(220)
+        self._left_anim.setEasingCurve(QEasingCurve.InOutCubic)
+        self._left_anim.finished.connect(self._on_left_anim_finished)
 
         # ---- 左栏 ----
         left = QFrame()
         left.setObjectName('leftPanel')
+        self._left_policy_saved = left.sizePolicy()  # 动画期间临时放宽, 结束后恢复
         lv = QVBoxLayout(left)
         lv.setContentsMargins(8, 8, 8, 8)
         lv.setSpacing(6)
@@ -3098,10 +3128,40 @@ class CompareWindow(QMainWindow):
         else:
             self._fs_bar.hide()
 
+    def _on_left_anim_finished(self):
+        """收起动画结束后真正隐藏左栏; 展开时恢复原尺寸策略并记住宽度。"""
+        w = self._left_anim_w
+        if w <= 0:
+            # 先 hide 再恢复策略, 避免 QSplitter 把 0 弹回 minimumSizeHint
+            self.left_panel.setVisible(False)
+            self.left_panel.setSizePolicy(self._left_policy_saved)
+        else:
+            self.left_panel.setSizePolicy(self._left_policy_saved)
+            self.left_panel.setVisible(True)
+            self._left_width_saved = w
+
     def toggle_left_panel(self):
-        vis = self.left_panel.isVisible()
-        self.left_panel.setVisible(not vis)
-        self.btn_toggle_left.setText('⟩' if vis else '⟨')
+        """隐藏/显示左侧列表: 220ms 缓入缓出宽度动画, 避免生硬闪现。"""
+        if self._left_anim.state() == QPropertyAnimation.Running:
+            self._left_anim.stop()
+        self._left_want_visible = not self._left_want_visible
+        if self._left_want_visible:
+            # 展开: 先让 widget 可见, 从 0 宽滑到上次展开宽度
+            width = self._left_width_saved or max(220, self.width() // 5)
+            self.left_panel.setVisible(True)
+            self._left_anim.setStartValue(0)
+            self._left_anim.setEndValue(width)
+            self.btn_toggle_left.setText('⟨')
+            self.btn_toggle_left.setToolTip('隐藏左侧视频列表')
+        else:
+            # 收起: 记住当前宽度, 滑到 0 后再真正 hide
+            width = max(0, self.splitter.sizes()[0])
+            self._left_width_saved = width
+            self._left_anim.setStartValue(width)
+            self._left_anim.setEndValue(0)
+            self.btn_toggle_left.setText('⟩')
+            self.btn_toggle_left.setToolTip('显示左侧视频列表')
+        self._left_anim.start()
 
     def closeEvent(self, e):
         for p in self.panes:
