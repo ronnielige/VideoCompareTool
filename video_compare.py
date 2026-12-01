@@ -2205,6 +2205,7 @@ class CompareWindow(QMainWindow):
         self._sb_anim.setEasingCurve(QEasingCurve.InOutCubic)
         self._tb_normal_h = 0                # 进入前记录的工具栏/状态栏高度
         self._sb_normal_h = 0
+        self._fs_left_width = 0              # 进入前记录的左栏宽度(退出时展开回)
 
         # 帧栅栏(seek 同步渲染): seek 后等所有路出帧, 再统一绘制,
         # 避免各分屏因解码快慢不同先后切换画面(割裂感)。
@@ -3108,7 +3109,13 @@ class CompareWindow(QMainWindow):
         if self._fs_pending == 'enter':
             self._fs_normal_geo = QRect(self.geometry())   # 记住进入前的普通几何
             self._fs_prev_left = self.left_panel.isVisible()
-            self.left_panel.setVisible(False)            # 左栏仍在整屏时同步收起
+            # 左栏: 宽度逐帧收缩到 0 (与窗口/工具栏同一条 420ms 时间轴),
+            # 不再瞬间 setVisible(False)。记下原宽度供退出时展开。
+            self._fs_left_width = (max(0, self.splitter.sizes()[0])
+                                   if self._fs_prev_left else 0)
+            self._left_anim.setDuration(420)
+            self._left_anim.setStartValue(self._fs_left_width)
+            self._left_anim.setEndValue(0)
             # 工具栏/状态栏: 记录高度, 用 maximumHeight 逐帧收缩到 0
             self._tb_normal_h = self.tool_bar_widget.height()
             self._sb_normal_h = self.statusBar().height()
@@ -3129,6 +3136,15 @@ class CompareWindow(QMainWindow):
             # 这样接下来的缩放动画是从整屏连续缩回, 无跳变。
             self.showNormal()
             self.setGeometry(QRect(scr_geo))
+            # 左栏: 从 0 逐帧展开回原宽度(与窗口缩小同步)。
+            # 必须先置可见并把宽度设 0(hidden 控件不参与布局, 宽度动画不会生效);
+            # _left_width_set(0) 会临时放宽尺寸策略, 让 0 宽不被 minimumSizeHint 弹回。
+            if self._fs_left_width > 0:
+                self.left_panel.setVisible(True)
+                self._left_width_set(0)
+            self._left_anim.setDuration(420)
+            self._left_anim.setStartValue(0)
+            self._left_anim.setEndValue(self._fs_left_width)
             # 工具栏/状态栏从 0 逐帧展开回原高度(与窗口缩小同步)。
             # 必须先 setVisible(True) 让它们参与布局, 否则 hidden 控件高度为 0 不动。
             self.tool_bar_widget.setMaximumHeight(0)
@@ -3144,8 +3160,9 @@ class CompareWindow(QMainWindow):
 
         self.btn_fs.setText('⛶')
         self._fs_geo_anim.start()
-        self._tb_anim.start()                # 三条动画同时长同曲线, 严格同步
+        self._tb_anim.start()                # 四条动画同时长同曲线, 严格同步
         self._sb_anim.start()
+        self._left_anim.start()
 
     def _on_fs_geo_done(self):
         """几何动画到位: 进入/退出全屏状态已在正确时机生效, 收尾状态。"""
@@ -3153,6 +3170,9 @@ class CompareWindow(QMainWindow):
         # (16777215=Qt 默认最大), 恢复正常的 sizeHint 驱动布局
         self.tool_bar_widget.setMaximumHeight(16777215)
         self.statusBar().setMaximumHeight(16777215)
+        # 左栏宽度动画与几何动画同步结束, 显隐/尺寸策略已由
+        # _on_left_anim_finished 处理; 这里只把手动切换按钮的常规时长恢复回来
+        self._left_anim.setDuration(220)
         if self._fs_pending == 'enter':
             # 窗口已铺满整屏, 此刻切 showFullScreen 不会改变可见几何
             self.showFullScreen()
@@ -3164,8 +3184,7 @@ class CompareWindow(QMainWindow):
             self._fs_mode = False
             self.tool_bar_widget.setVisible(True)
             self.statusBar().setVisible(True)
-            if self._fs_prev_left is not None:
-                self.left_panel.setVisible(self._fs_prev_left)
+            # 左栏已由宽度动画展开, 无需再瞬间 setVisible
         self._fs_transitioning = False
         self._fs_pending = None
 
@@ -3216,6 +3235,8 @@ class CompareWindow(QMainWindow):
 
     def toggle_left_panel(self):
         """隐藏/显示左侧列表: 220ms 缓入缓出宽度动画, 避免生硬闪现。"""
+        if self._fs_transitioning:
+            return  # 全屏转场中左栏由转场动画驱动, 忽略手动切换避免打断
         if self._left_anim.state() == QPropertyAnimation.Running:
             self._left_anim.stop()
         self._left_want_visible = not self._left_want_visible
