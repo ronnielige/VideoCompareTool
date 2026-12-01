@@ -34,6 +34,12 @@ from PySide6.QtWidgets import (
     QStyleOptionSlider,
 )
 
+# 共享主题模块位于两级目录之上(两个对比工具共用同一份美化代码)
+_THEME_PARENT = str(Path(__file__).resolve().parent.parent)
+if _THEME_PARENT not in sys.path:
+    sys.path.insert(0, _THEME_PARENT)
+from ui_theme import ThemeController, build_qss, load_theme
+
 APP_NAME = "视频对比工具"
 APP_VERSION = "1.0.0.2"     # 重大更新后由用户指定升级
 TOOL_BUILD = "v22.22"       # 内部迭代号: 显示在窗口标题, 便于确认安装的是新构建
@@ -635,9 +641,8 @@ class VideoListItemWidget(QWidget):
         self.checkbox.setToolTip(self.path + '\n\n勾选 = 参与对比分屏')
         lay.addWidget(self.checkbox, 1)
         self.btn = QPushButton('✕')
+        self.btn.setObjectName('btnRemove')
         self.btn.setFixedSize(20, 20)
-        self.btn.setStyleSheet('QPushButton{border:none;color:#888;padding:0;}'
-                               'QPushButton:hover{color:#e55;}')
         self.btn.setToolTip('从列表移除该视频')
         self.btn.clicked.connect(lambda: self.removeClicked.emit(self))
         lay.addWidget(self.btn)
@@ -1809,6 +1814,8 @@ class CompareWindow(QMainWindow):
         self.metas = []
         self._split_mode = False         # 分割对比模式(仅 2 个视频)
         self._wipe_pane = None
+        # 共享主题: 浅色/深色一键切换, 跨启动记忆 (样式在 ThemeController 内应用到 app)
+        self.theme_ctl = ThemeController()
         # 持久化设置(QSettings, Windows 下存注册表): 记住上次打开视频的目录
         self._settings = QSettings("ArcVideoTools", "VideoCompareTool")
         self._last_dir = self._settings.value("last_dir", "", str) or ""
@@ -1866,6 +1873,7 @@ class CompareWindow(QMainWindow):
         tool.setContentsMargins(10, 8, 10, 8)
         tool.setSpacing(6)
         self.btn_toggle_left = QPushButton('⟨')
+        self.btn_toggle_left.setObjectName('btnToggleLeft')
         self.btn_toggle_left.setFixedWidth(32)
         self.btn_toggle_left.setToolTip('隐藏/显示左侧视频列表')
         self.btn_toggle_left.clicked.connect(self.toggle_left_panel)
@@ -1946,11 +1954,14 @@ class CompareWindow(QMainWindow):
         self.b_help = b_help
         b_help.clicked.connect(lambda: show_help_dialog(self))
         tool.addWidget(b_help)
+        # 浅色/深色主题切换按钮 (共享主题模块提供图标与记忆)
+        self.btn_theme = self.theme_ctl.make_button(self)
+        tool.addWidget(self.btn_theme)
         # 统一工具栏按钮高度: 全部垂直 Expanding, 取同一布局高度
         # (纯图标按钮 sizeHint 偏高, 文字按钮偏矮, 锁死任意高度都会错位)
         for b in (self.btn_toggle_left, self.btn_play, b_prev, b_next,
                   b_fit, b_100, self.btn_split, self.btn_fs,
-                  self.btn_hw, b_help):
+                  self.btn_hw, b_help, self.btn_theme):
             sp = b.sizePolicy()
             sp.setVerticalPolicy(QSizePolicy.Expanding)
             b.setSizePolicy(sp)
@@ -2410,7 +2421,7 @@ class CompareWindow(QMainWindow):
         tip = QLabel('硬解失败会自动回退软解; 多路同一 GPU 硬解会排队,'
                      '自动分配可把各路分摊到不同设备')
         tip.setWordWrap(True)
-        tip.setStyleSheet('color:#8a94a2; font-size:11px;')
+        tip.setObjectName('hintText')   # 颜色由共享 QSS 按主题提供
         v.addWidget(tip)
         dlg.adjustSize()
         btn_pos = self.btn_hw.mapToGlobal(self.btn_hw.rect().bottomLeft())
@@ -2967,105 +2978,13 @@ class CompareWindow(QMainWindow):
         super().closeEvent(e)
 
 
-MODERN_QSS = '''
-* { font-size: 13px; }
-QMainWindow { background: #f5f6f8; }
-
-QPushButton {
-    background: #ffffff; color: #2b3440;
-    border: 1px solid #d4dae2; border-radius: 6px;
-    padding: 6px 14px;
-}
-QPushButton:hover  { border-color: #2d6ca3; color: #1b4b7a; background: #f4f8fc; }
-QPushButton:pressed { background: #e4eef8; }
-QPushButton:disabled { color: #a5aeb9; border-color: #e2e6ec; background: #f5f6f8; }
-QPushButton:focus { outline: none; }
-
-QPushButton#btnPlay {
-    background: #eef4fb; color: #1b4b7a; border-color: #bcd0e4; font-weight: 600;
-}
-QPushButton#btnPlay:hover { background: #e0edf9; }
-QPushButton#btnFs {
-    background: #eef4fb; color: #1b4b7a; border-color: #bcd0e4;
-}
-QPushButton#btnFs:hover { background: #e0edf9; }
-
-QListWidget {
-    background: #ffffff; border: 1px solid #e2e6ec; border-radius: 8px;
-    padding: 4px; outline: 0;
-}
-QListWidget::item { padding: 0px 2px; margin: 0px; }
-QListWidget::item:hover { background: #f0f4f9; }
-QListWidget::item:selected { background: #e1eefc; color: #1b4b7a; }
-
-QCheckBox { color: #1f2733; spacing: 6px; background: transparent; }
-QCheckBox::indicator { width: 15px; height: 15px; }
-
-QFrame#leftPanel { background: #f5f6f8; border: none; border-right: 1px solid #e4e8ee; }
-QFrame#toolBar { background: #ffffff; border: none; border-bottom: 1px solid #e4e8ee; }
-QLabel#sectionLabel { color: #8a94a2; font-size: 12px; font-weight: 600; padding: 2px; }
-QLabel#timeLabel { color: #2b3440; font-family: Consolas, monospace; font-size: 12px; }
-QLabel#zoomChip {
-    background: #eef4fb; color: #1b4b7a; border: none;
-    border-radius: 11px; padding: 4px 12px; font-weight: 600;
-}
-
-QSlider::groove:horizontal { height: 6px; background: #e2e7ee; border-radius: 3px; }
-QSlider::handle:horizontal { width: 14px; margin: -5px 0; background: #2563eb; border-radius: 7px; }
-QSlider::handle:horizontal:hover { background: #1d4ed8; }
-QSlider::sub-page:horizontal { background: #93b8e8; border-radius: 3px; }
-
-QStatusBar { background: #f5f6f8; color: #6b7684; border-top: 1px solid #e4e8ee; }
-QStatusBar::item { border: none; }
-
-QSplitter::handle { background: #f5f6f8; }
-QSplitter::handle:hover { background: #cfe0f2; }
-
-QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
-QScrollBar::handle:vertical { background: #c9d2dd; border-radius: 4px; min-height: 30px; }
-QScrollBar::handle:vertical:hover { background: #a8b6c6; }
-QScrollBar:horizontal { background: transparent; height: 10px; margin: 2px; }
-QScrollBar::handle:horizontal { background: #c9d2dd; border-radius: 4px; min-width: 30px; }
-QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
-QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
-
-QToolTip {
-    background: #2b3440; color: #ffffff; border: none;
-    padding: 6px 9px; border-radius: 4px; font-size: 12px;
-}
-
-/* 全屏底部悬浮控制条 */
-QFrame#fsBar {
-    background: rgba(18, 20, 26, 215);
-    border: 1px solid rgba(255, 255, 255, 32);
-    border-radius: 10px;
-}
-QFrame#fsBar QPushButton {
-    background: rgba(255, 255, 255, 42); color: #eef1f5;
-    border: none; border-radius: 6px; padding: 4px 0; font-size: 15px;
-}
-QFrame#fsBar QPushButton:hover  { background: rgba(255, 255, 255, 72); }
-QFrame#fsBar QPushButton:pressed { background: rgba(255, 255, 255, 96); }
-QFrame#fsBar QLabel { color: #d7dde5; font-size: 12px; }
-QFrame#fsBar QSlider { height: 22px; }
-QFrame#fsBar QSlider::groove:horizontal {
-    height: 5px; background: rgba(255, 255, 255, 58); border-radius: 2px;
-}
-QFrame#fsBar QSlider::handle:horizontal {
-    width: 13px; margin: -5px 0; border-radius: 6px; background: #4d94e8;
-}
-QFrame#fsBar QSlider::handle:horizontal:hover { background: #7ab2f2; }
-QFrame#fsBar QSlider::sub-page:horizontal {
-    background: #4d94e8; border-radius: 2px;
-}
-'''
+MODERN_QSS = build_qss(load_theme())   # 兼容旧引用; 实际主题由 ThemeController 应用
 
 
 def main():
     app = QApplication(sys.argv)
     app.setWindowIcon(app_icon())   # 应用级图标(窗口未单独设置时兜底)
-    app.setStyleSheet(MODERN_QSS)
-    win = CompareWindow()
+    win = CompareWindow()           # 构造时 ThemeController 已应用主题 QSS
     win.show()
     args = [a for a in sys.argv[1:] if os.path.isfile(a)]
     if args:

@@ -3,7 +3,7 @@
 
 a = Analysis(
     ['video_compare.py'],
-    pathex=[],
+    pathex=['..'],   # 共享主题模块 ui_theme.py 位于上级目录
     binaries=[],
     datas=[('icon.png', '.'), ('icon.ico', '.')],
     hiddenimports=[],
