@@ -160,7 +160,7 @@ _HELP_HTML = _HELP_STYLE + '''
 <li><b>缩放平移</b>：滚轮以鼠标为中心缩放，拖拽平移，所有分屏显示同一区域；双击在 适配 / 100% 间切换。</li>
 <li><b>跨屏准星</b>：鼠标所在分屏的内容位置，在其他分屏的相同内容点显示橙色定位准星（圆圈+十字），方便对齐比较。</li>
 <li><b>缩放徽章</b>：每个分屏右下角显示相对该路视频原生像素的缩放比例。</li>
-<li><b>实时帧率</b>：播放中每个分屏右上角显示实测显示帧率（绿色 fps 徽章，暂停/帧进时隐藏）。</li>
+<li><b>实时帧率 / 码率</b>：播放中每个分屏右上角显示实测显示帧率（绿色 fps）与实时码率（青色 kbps 徽章），按最近 1 秒视频时间内的 packet 字节数统计，暂停/帧进时隐藏。</li>
 <li><b>多分辨率归一</b>：分辨率不同的视频自动以最高分辨率为基准归一，画面内容区域一致。</li>
 <li><b>内存保护</b>：系统可用内存低于 500MB 时，新勾选的分屏暂不自动解码，分屏内显示提示和「强行加载」按钮，由用户决定是否加载（加载后可能卡顿）。</li>
 <li><b>解码设置</b>：工具栏 ⚙ 按钮（帮助按钮左侧）弹出浮窗，可切换<b>软解 / 自动分配 / 指定硬解后端</b>（NVDEC/QSV/AMF/D3D11VA/DXVA2）。自动分配会把各路视频分摊到不同硬解设备，降低整机 CPU 占用；分屏左上角标题实时显示本路解码方式（绿色=硬解如 NVDEC，灰色 CPU=软解）。</li>
@@ -298,17 +298,24 @@ class VideoSource(QObject):
         self._thread = threading.Thread(target=self._run, daemon=True)
         self.mode = "idle"               # idle / seeking / playing / eof
         self._decoded_pts = None         # 最新解码到的 pts (线程写, UI 读)
+        # 实时码率: 解码线程记录每个 packet 的 (归一化 pts, size), UI 按
+        # 播放头位置取最近 1 秒视频时间内的字节和换算 kbps。按 PTS 而非
+        # wall clock 统计, 预解码领先/背压等待都不会让码率虚高虚低。
+        self._bitrate_log = deque()
+        self._bitrate_lock = threading.Lock()
         self._thread.start()
 
     # ---------- UI 调用的接口 ----------
     def request_seek(self, t, gen=None):
         self.mode = "seeking"
         self._clear_frames()
+        self._clear_bitrate()
         self._cmd.put(("seek", (float(t), gen)))
 
     def request_play(self, t):
         self.mode = "playing"
         self._decoded_pts = float(t)     # 播放起点, 防止时钟领跑
+        self._clear_bitrate()
         # 丢弃 seek 遗留帧(pts=播放点): 否则起步爬行帧(pts 更小)会被它挡在
         # display_at 的消费规则之外, 缓存被 seek 帧占位导致爬行被背压节流
         self._clear_frames()
@@ -324,6 +331,52 @@ class VideoSource(QObject):
     def _clear_frames(self):
         with self.frames_lock:
             del self.frames[:]
+
+    def _clear_bitrate(self):
+        with self._bitrate_lock:
+            self._bitrate_log.clear()
+
+    def _note_packets(self, packets, t_end):
+        """记录一批 packet 的 (pts, size); pts 归一化到与显示帧同一时间轴。
+
+        t_end 为本批的结束时间(秒), 用于丢弃远早于播放头的旧记录, 防止
+        长时间播放时队列无限增长。B 帧的 packet.pts 可能乱序, 统计窗口
+        按 pts 值过滤, 不受入队顺序影响。
+        """
+        if not packets:
+            return
+        with self._bitrate_lock:
+            for pts, size in packets:
+                self._bitrate_log.append((pts, size))
+            # 保留最近约 3 秒, 足够 1s 统计窗口 + seek 抖动
+            cut = t_end - 3.0
+            while self._bitrate_log and self._bitrate_log[0][0] < cut:
+                self._bitrate_log.popleft()
+
+    def measured_bitrate(self, playhead):
+        """播放头附近最近 1 秒视频时间的码率(kbps 整数); 样本不足返回 None。
+
+        按 PTS 窗口 [playhead-1, playhead] 累加 packet 字节, 再按实际
+        时间跨度归一到 1s。这样解码领先/卡顿都不影响, 反应的是视频本身
+        在这一秒的码率。
+        """
+        if playhead is None:
+            return None
+        with self._bitrate_lock:
+            items = list(self._bitrate_log)
+        if len(items) < 2:
+            return None
+        lo = playhead - 1.0
+        sel = [(p, s) for p, s in items if lo <= p <= playhead + 1e-6]
+        if len(sel) < 2:
+            return None
+        span = max(p for p, _ in sel) - min(p for p, _ in sel)
+        if span < 0.25:
+            return None
+        total = sum(s for _, s in sel)
+        if total <= 0:
+            return None
+        return int(total * 8 / span / 1000.0 + 0.5)
 
     # ---------- 解码线程 ----------
     def _run(self):
@@ -525,11 +578,15 @@ class VideoSource(QObject):
             # 解码器位置随后续 ctn.decode 自然衔接 t 之后的帧
             arr, pts = self._decode_at(ctn, st, tb, t)
             self._clear_frames()
+            self._clear_bitrate()
             if arr is not None:
                 self._decoded_pts = pts
                 self._push(pts, arr)
                 self.frameReady.emit(self.idx, pts, None)
-            gen = ctn.decode(video=0)
+            # demux 而非 ctn.decode(): 后者把 packet 藏起来拿不到 size,
+            # 无法统计码率。demux 后对每个 packet 调 decode() 解帧, 并把
+            # (packet.pts, packet.size) 收进批次, 随帧推进记录到窗口。
+            demux = ctn.demux(st)
             restart = False
             while self.mode == "playing":
                 try:
@@ -543,6 +600,7 @@ class VideoSource(QObject):
                     self.mode = "seeking"
                     st_t, st_gen = arg
                     arr, pts = self._decode_at(ctn, st, tb, st_t)
+                    self._clear_bitrate()
                     if arr is not None:
                         self._decoded_pts = pts
                         self._push(pts, arr)
@@ -561,15 +619,25 @@ class VideoSource(QObject):
                     t = arg
                     restart = True
                     break
+                # 取一个 packet: 记录其 size, 再解出该 packet 里的帧。
+                # 一个 packet 可能解出多帧(B 帧重排), 也可能 0 帧, 故用内层
+                # 生成器逐个取帧; 帧的 pts 与 packet 一致, 用同一时间基准。
                 try:
-                    fr = next(gen)
+                    pkt = next(demux)
                 except StopIteration:
                     return  # EOF
-                pts = (float(fr.pts * tb) - self._t0
-                       if fr.pts is not None else 0.0)
-                arr = self._rotate(np.ascontiguousarray(fr.to_ndarray(format="rgb24")))
-                self._decoded_pts = pts
-                self._push(pts, arr)
+                pp = (float(pkt.pts * tb) - self._t0
+                      if pkt.pts is not None else None)
+                psz = int(pkt.size or 0)
+                if pp is not None and psz > 0:
+                    self._note_packets([(pp, psz)], pp)
+                for fr in pkt.decode():
+                    pts = (float(fr.pts * tb) - self._t0
+                           if fr.pts is not None else pp or 0.0)
+                    arr = self._rotate(np.ascontiguousarray(
+                        fr.to_ndarray(format="rgb24")))
+                    self._decoded_pts = pts
+                    self._push(pts, arr)
                 # 背压: 缓存满时等 UI 消费
                 while self.mode == "playing" and len(self.frames) >= FRAME_CACHE:
                     time.sleep(0.004)
@@ -929,6 +997,12 @@ class VideoPane(QWidget):
             return None
         return (len(m) - 1) / span
 
+    def measured_bitrate(self):
+        """当前显示帧附近的实时码率(kbps 整数); 无源/样本不足返回 None。"""
+        if self.source is None or self._disp is None:
+            return None
+        return self.source.measured_bitrate(self._disp[0])
+
     def displayed_pts(self):
         return self._disp[0] if self._disp else None
 
@@ -1209,24 +1283,37 @@ class VideoPane(QWidget):
             p.setPen(QColor(140, 235, 160) if self._hw_backend
                      else QColor(150, 155, 165))
             p.drawText(8 + fm_t.horizontalAdvance(base_txt), 16, hw_txt)
-        # 右上角: 实时播放帧率(绿色, 播放中且样本充足) / EOF 标记(避让帧率徽章)
-        fps_m = self.measured_fps()
-        fps_rect_x = self.width() - 44
-        if getattr(self.window(), "playing", False) and fps_m is not None:
-            f2 = QFont(); f2.setPointSize(8)
-            fm2 = QFontMetrics(f2)
-            ftxt = "%.1f fps" % fps_m
-            fw_ = fm2.horizontalAdvance(ftxt) + 12
-            fx = self.width() - fw_ - 6
-            p.fillRect(fx, 3, fw_, 18, QColor(0, 0, 0, 150))
-            p.setPen(QColor(120, 230, 140))
-            p.setFont(f2)
-            p.drawText(fx + 6, 16, ftxt)
-            fps_rect_x = fx - 44
+        # 右上角: 实时码率(青色) + 播放帧率(绿色), 播放中且样本充足才显示
+        # 从右往左排: fps 最右, 码率紧邻其左, EOF 再往左避让
+        playing = bool(getattr(self.window(), "playing", False))
+        f2 = QFont(); f2.setPointSize(8)
+        fm2 = QFontMetrics(f2)
+        right_x = self.width() - 6
+        if playing:
+            br = self.measured_bitrate()
+            if br is not None:
+                btxt = "%d kbps" % br
+                bw_ = fm2.horizontalAdvance(btxt) + 12
+                bx = right_x - bw_
+                p.fillRect(bx, 3, bw_, 18, QColor(0, 0, 0, 150))
+                p.setPen(QColor(120, 200, 255))
+                p.setFont(f2)
+                p.drawText(bx + 6, 16, btxt)
+                right_x = bx - 4
+            fps_m = self.measured_fps()
+            if fps_m is not None:
+                ftxt = "%.1f fps" % fps_m
+                fw_ = fm2.horizontalAdvance(ftxt) + 12
+                fx = right_x - fw_
+                p.fillRect(fx, 3, fw_, 18, QColor(0, 0, 0, 150))
+                p.setPen(QColor(120, 230, 140))
+                p.setFont(f2)
+                p.drawText(fx + 6, 16, ftxt)
+                right_x = fx - 44
         if self._status == "eof":
             p.setPen(QColor(210, 170, 70))
             p.setFont(QFont())
-            p.drawText(fps_rect_x, 16, "EOF")
+            p.drawText(right_x, 16, "EOF")
         # 右下角缩放徽章: 相对本路视频原生像素的缩放比例
         if self._disp is not None:
             z = rect[4] * self._virt_scale()
@@ -1364,17 +1451,29 @@ class WipePane(QWidget):
             p.setPen(QColor(120, 190, 255))
             p.setFont(f2)
             p.drawText(int(bx) + 6, int(by) + 14, ztxt)
-        # 实时播放帧率: A 在分割线左侧 / B 在右上角(都在标题条下方, 绿色)
+        # 实时码率(青色) + 播放帧率(绿色): A 在分割线左侧 / B 在右上角,
+        # 都在标题条下方; 各自从右往左排 fps 最右、码率紧邻其左
         if getattr(self.window(), "playing", False):
             f2 = QFont(); f2.setPointSize(8)
             fm2 = QFontMetrics(f2)
             for pt, rx in ((self.pa, dx), (self.pb, W)):
+                edge = rx - 6
+                br = pt.measured_bitrate()
+                if br is not None:
+                    btxt = "%d kbps" % br
+                    bw3 = fm2.horizontalAdvance(btxt) + 12
+                    bx = edge - bw3
+                    p.fillRect(int(bx), 26, bw3, 18, QColor(0, 0, 0, 150))
+                    p.setPen(QColor(120, 200, 255))
+                    p.setFont(f2)
+                    p.drawText(int(bx) + 6, 39, btxt)
+                    edge = bx - 4
                 fps_m = pt.measured_fps()
                 if fps_m is None:
                     continue
                 ftxt = "%.1f fps" % fps_m
                 fw3 = fm2.horizontalAdvance(ftxt) + 12
-                fx = rx - fw3 - 6
+                fx = edge - fw3
                 p.fillRect(int(fx), 26, fw3, 18, QColor(0, 0, 0, 150))
                 p.setPen(QColor(120, 230, 140))
                 p.setFont(f2)

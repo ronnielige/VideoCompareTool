@@ -14,7 +14,7 @@
 - **分割（AB）对比**：恰好勾选 2 个视频时可用「⇔ AB 对比」，两个视频合为一屏，中间分割线可拖拽，对比同一内容区域的不同部分
 - **缩放 / 平移**：滚轮缩放、拖拽平移、双击归位；QPixmap 键控缓存 + 源裁剪绘制，4K 视频下依然流畅
 - **多分辨率归一**：不同分辨率视频以像素数最高的一路为基准归一，所有分屏显示同一内容区域，右下角徽章显示相对各路原生像素的缩放比例
-- **实时帧率**：播放中每个分屏右上角显示实测显示帧率（fps 徽章），解码掉帧一目了然
+- **实时帧率 / 码率**：播放中每个分屏右上角显示实测帧率（绿色 fps）与实时码率（青色 kbps，按最近 1 秒视频时间内的 packet 字节数统计），解码掉帧与码率波动一目了然
 - **内存保护**：系统可用内存低于 500MB 时新分屏暂不自动解码，分屏内显示提示和「强行加载」按钮，由用户决定是否加载
 - **全屏控制条**：全屏模式下鼠标移到屏幕底部浮现播放 / 暂停与进度条（深色半透明），支持拖动 seek，移开后自动隐藏
 - **旋转视频**：自动读取 rotate 元数据（DISPLAYMATRIX）并转正显示
@@ -110,6 +110,7 @@ python test_sync_render.py        # 多分屏同帧同步渲染
 python test_step_sync.py          # 帧步进同步 / 连点不丢帧
 python test_play_after_seek.py    # seek / 帧进后播放正常
 python test_fps_badge.py          # 实时帧率徽章
+python test_bitrate.py            # 实时码率: demux packet 统计 / PTS 窗口 / seek 清空
 python test_ui_toolbar.py         # 工具栏与默认勾选
 python test_toolbar_icons.py      # 播放/帧步进纯图标, 缩放按钮移除后 F/1 快捷键仍在
 python test_rotation_and_ui.py    # 路径悬浮 / 旋转视频 / AB 按钮
