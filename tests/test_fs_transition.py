@@ -50,10 +50,15 @@ assert win._fs_normal_geo is not None, "应记录进入前几何"
 assert not win._fs_mode, "动画中不应提前切全屏状态"
 pump(120)
 mid_geo = win.geometry()
-print("2. 动画中几何:", mid_geo, "高度:", mid_geo.height(), "起始高度:", normal_geo.height())
+tb_h = win.tool_bar_widget.height()
+sb_h = win.statusBar().height()
+print("2. 动画中几何高度:", mid_geo.height(), "起始:", normal_geo.height(),
+      "| 工具栏高度:", tb_h, "状态栏:", sb_h)
 # 用高度判断(宽度可能被最小宽度约束卡住), 验证连续位移
 assert mid_geo.height() > normal_geo.height(), "动画中窗口应变大(连续位移)"
+assert 0 < tb_h < win._tb_normal_h, "工具栏应逐帧收缩(非瞬间消失)"
 assert wait_transition(), "进入转场未结束"
+assert not win.tool_bar_widget.isVisible() and not win.statusBar().isVisible(), "进入全屏后控件应隐藏"
 assert win._fs_mode, "转场结束后应处于全屏"
 assert win._fs_poll.isActive(), "全屏轮询应启动"
 print("   进入全屏完成, 结束几何:", win.geometry())
@@ -63,10 +68,13 @@ win.toggle_fullscreen_mode()
 assert win._fs_transitioning
 pump(120)
 mid_geo2 = win.geometry()
-print("3. 退出动画中几何:", mid_geo2, "高度:", mid_geo2.height())
+tb_h2 = win.tool_bar_widget.height()
+print("3. 退出动画中几何高度:", mid_geo2.height(), "工具栏高度:", tb_h2)
 assert mid_geo2.height() < win.screen().geometry().height(), "退出动画中窗口应从整屏缩小"
+assert 0 < tb_h2 < win._tb_normal_h, "工具栏应逐帧展开(非瞬间出现)"
 assert wait_transition(), "退出转场未结束"
 assert not win._fs_mode and not win._fs_poll.isActive(), "退出后应非全屏且轮询停止"
+assert win.tool_bar_widget.isVisible() and win.statusBar().isVisible(), "退出后控件应恢复"
 print("   退出全屏完成, 结束几何:", win.geometry())
 
 # ---- 4. 动画中重复触发被忽略(防抖) ----

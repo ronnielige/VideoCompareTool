@@ -2194,6 +2194,17 @@ class CompareWindow(QMainWindow):
         self._fs_transitioning = False
         self._fs_pending = None              # 'enter' / 'exit'
         self._fs_normal_geo = None           # 进入前记录的普通窗口几何(退出时缩回)
+        # 工具栏/状态栏随窗口缩放同步做高度收缩/展开, 避免瞬间消失/出现的突兀。
+        # 动画 maximumHeight(布局会据此重新分配空间), 与窗口几何动画同时长同曲线。
+        FS_CHROME_MS = 420
+        self._tb_anim = QPropertyAnimation(self.tool_bar_widget, b'maximumHeight')
+        self._tb_anim.setDuration(FS_CHROME_MS)
+        self._tb_anim.setEasingCurve(QEasingCurve.InOutCubic)
+        self._sb_anim = QPropertyAnimation(self.statusBar(), b'maximumHeight')
+        self._sb_anim.setDuration(FS_CHROME_MS)
+        self._sb_anim.setEasingCurve(QEasingCurve.InOutCubic)
+        self._tb_normal_h = 0                # 进入前记录的工具栏/状态栏高度
+        self._sb_normal_h = 0
 
         # 帧栅栏(seek 同步渲染): seek 后等所有路出帧, 再统一绘制,
         # 避免各分屏因解码快慢不同先后切换画面(割裂感)。
@@ -3096,11 +3107,17 @@ class CompareWindow(QMainWindow):
 
         if self._fs_pending == 'enter':
             self._fs_normal_geo = QRect(self.geometry())   # 记住进入前的普通几何
-            # 控件先收起(随窗口一起放大, 不会在放大后突然消失)
             self._fs_prev_left = self.left_panel.isVisible()
-            self.left_panel.setVisible(False)
-            self.tool_bar_widget.setVisible(False)
-            self.statusBar().setVisible(False)
+            self.left_panel.setVisible(False)            # 左栏仍在整屏时同步收起
+            # 工具栏/状态栏: 记录高度, 用 maximumHeight 逐帧收缩到 0
+            self._tb_normal_h = self.tool_bar_widget.height()
+            self._sb_normal_h = self.statusBar().height()
+            self.tool_bar_widget.setMaximumHeight(self._tb_normal_h)
+            self.statusBar().setMaximumHeight(self._sb_normal_h)
+            self._tb_anim.setStartValue(self._tb_normal_h)
+            self._tb_anim.setEndValue(0)
+            self._sb_anim.setStartValue(self._sb_normal_h)
+            self._sb_anim.setEndValue(0)
             # 从当前矩形平滑放大到整屏; showFullScreen 留到动画结束再调
             self._fs_geo_anim.setStartValue(QRect(self.geometry()))
             self._fs_geo_anim.setEndValue(scr_geo)
@@ -3112,23 +3129,39 @@ class CompareWindow(QMainWindow):
             # 这样接下来的缩放动画是从整屏连续缩回, 无跳变。
             self.showNormal()
             self.setGeometry(QRect(scr_geo))
-            # 控件留到动画缩回到位后再恢复(与进入时对称, 避免整屏时突然出现)
+            # 工具栏/状态栏从 0 逐帧展开回原高度(与窗口缩小同步)。
+            # 必须先 setVisible(True) 让它们参与布局, 否则 hidden 控件高度为 0 不动。
+            self.tool_bar_widget.setMaximumHeight(0)
+            self.statusBar().setMaximumHeight(0)
+            self.tool_bar_widget.setVisible(True)
+            self.statusBar().setVisible(True)
+            self._tb_anim.setStartValue(0)
+            self._tb_anim.setEndValue(self._tb_normal_h)
+            self._sb_anim.setStartValue(0)
+            self._sb_anim.setEndValue(self._sb_normal_h)
             self._fs_geo_anim.setStartValue(QRect(scr_geo))
             self._fs_geo_anim.setEndValue(self._fs_normal_geo or QRect(self.geometry()))
 
         self.btn_fs.setText('⛶')
         self._fs_geo_anim.start()
+        self._tb_anim.start()                # 三条动画同时长同曲线, 严格同步
+        self._sb_anim.start()
 
     def _on_fs_geo_done(self):
         """几何动画到位: 进入/退出全屏状态已在正确时机生效, 收尾状态。"""
+        # 工具栏/状态栏高度动画与几何动画同步结束, 复位 maximumHeight 到默认
+        # (16777215=Qt 默认最大), 恢复正常的 sizeHint 驱动布局
+        self.tool_bar_widget.setMaximumHeight(16777215)
+        self.statusBar().setMaximumHeight(16777215)
         if self._fs_pending == 'enter':
             # 窗口已铺满整屏, 此刻切 showFullScreen 不会改变可见几何
             self.showFullScreen()
+            self.tool_bar_widget.setVisible(False)
+            self.statusBar().setVisible(False)
             self._fs_mode = True
             self._fs_poll.start()
         elif self._fs_pending == 'exit':
             self._fs_mode = False
-            # 窗口已缩回到普通尺寸, 此刻恢复控件, 无突兀感
             self.tool_bar_widget.setVisible(True)
             self.statusBar().setVisible(True)
             if self._fs_prev_left is not None:
