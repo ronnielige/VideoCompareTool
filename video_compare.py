@@ -3165,7 +3165,19 @@ class CompareWindow(QMainWindow):
         self._left_anim.start()
 
     def _on_fs_geo_done(self):
-        """几何动画到位: 进入/退出全屏状态已在正确时机生效, 收尾状态。"""
+        """几何动画到位: 等四条动画都结束, 画完最后一帧再切全屏状态。"""
+        # 四条动画同时长, 但 finished 信号先后顺序不保证; 提前收尾会让
+        # 左栏最小宽度/工具栏高度还没恢复就被测试或后续操作读到。
+        if (self._left_anim.state() == QPropertyAnimation.Running
+                or self._tb_anim.state() == QPropertyAnimation.Running
+                or self._sb_anim.state() == QPropertyAnimation.Running):
+            QTimer.singleShot(0, self._on_fs_geo_done)
+            return
+        enter = self._fs_pending == 'enter'
+        if enter:
+            # 先隐藏再复位 maximumHeight, 否则工具栏会在下一帧弹回原高度
+            self.tool_bar_widget.setVisible(False)
+            self.statusBar().setVisible(False)
         # 工具栏/状态栏高度动画与几何动画同步结束, 复位 maximumHeight 到默认
         # (16777215=Qt 默认最大), 恢复正常的 sizeHint 驱动布局
         self.tool_bar_widget.setMaximumHeight(16777215)
@@ -3173,18 +3185,29 @@ class CompareWindow(QMainWindow):
         # 左栏宽度动画与几何动画同步结束, 显隐/尺寸策略已由
         # _on_left_anim_finished 处理; 这里只把手动切换按钮的常规时长恢复回来
         self._left_anim.setDuration(220)
-        if self._fs_pending == 'enter':
-            # 窗口已铺满整屏, 此刻切 showFullScreen 不会改变可见几何
+        if enter:
+            # 先把"已铺满屏幕但还没改窗口样式"的这一帧画出来, 再切状态。
+            # showFullScreen() 改原生样式时可能露出未绘制的一帧 (闪一下)。
+            self.repaint()
+            QTimer.singleShot(0, self._finish_fs_enter)
+            return
+        # 退出: showNormal 已在动画开始处完成, 这里只收尾
+        self._fs_mode = False
+        self.tool_bar_widget.setVisible(True)
+        self.statusBar().setVisible(True)
+        self._fs_transitioning = False
+        self._fs_pending = None
+
+    def _finish_fs_enter(self):
+        """下一事件循环切全屏: 抑制原生重绘闪烁, 切完强制补画一帧。"""
+        self.setUpdatesEnabled(False)
+        try:
             self.showFullScreen()
-            self.tool_bar_widget.setVisible(False)
-            self.statusBar().setVisible(False)
             self._fs_mode = True
             self._fs_poll.start()
-        elif self._fs_pending == 'exit':
-            self._fs_mode = False
-            self.tool_bar_widget.setVisible(True)
-            self.statusBar().setVisible(True)
-            # 左栏已由宽度动画展开, 无需再瞬间 setVisible
+        finally:
+            self.setUpdatesEnabled(True)
+            self.repaint()
         self._fs_transitioning = False
         self._fs_pending = None
 
