@@ -27,7 +27,7 @@ inst.payload_dir = lambda: __import__('pathlib').Path(fake_payload)
 win = inst.InstallerWindow()
 
 install_calls = []
-orig_install = inst.CopyWorker.__init__
+orig_install = inst.InstallWorker.__init__
 
 
 def spy_init(self, src, dst, parent=None):
@@ -35,16 +35,16 @@ def spy_init(self, src, dst, parent=None):
     orig_install(self, src, dst, parent=None)
 
 
-inst.CopyWorker.__init__ = spy_init
+inst.InstallWorker.__init__ = spy_init
 # 不真正启动线程
-inst.CopyWorker.start = lambda self: None
+inst.InstallWorker.start = lambda self: None
 
 # 1. 点「立即安装」 -> 启动安装
 win.dir_edit.setText(tempfile.gettempdir())
 win.install()
 assert len(install_calls) == 1, f"第1步: install_calls={len(install_calls)}"
 assert win.b_install.text() == '立即安装'
-print('1. 点「立即安装」-> CopyWorker 启动 OK')
+print('1. 点「立即安装」-> InstallWorker 启动 OK')
 
 # 2. 模拟复制完成回调
 fake_target = os.path.join(tempfile.gettempdir(), '_inst_test_target')

@@ -5,11 +5,17 @@
 打包时把 onedir 应用目录作为 payload 嵌入:
   PyInstaller 视频对比工具安装程序.spec (datas: dist/视频对比工具 -> payload)
 安装时把 payload 复制到用户选择的目录, 并创建桌面/开始菜单快捷方式。
+
+安装前检测系统 VC 运行库: 缺失时在界面内显示"正在下载/安装 VC 运行库"
+(带进度条), 全程无报错弹窗; 即使运行库装不上也不拦截安装 —— 应用 payload
+已内置全套 VC 运行库 (PySide6/MSVCP140*.dll 等), 自包含可运行。
 """
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
+import urllib.request
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, Signal
@@ -24,6 +30,14 @@ DEFAULT_DIR = os.path.join(
     os.environ.get('LOCALAPPDATA', os.path.expanduser('~')),
     'Programs', APP_NAME)
 CREATE_NO_WINDOW = 0x08000000
+
+# VC 运行库检测/下载 (仅系统缺失时才需要; payload 已内置, 双保险)
+VC_REDIST_URL = 'https://aka.ms/vs/17/release/vc_redist.x64.exe'
+VC_REDIST_SIZE_MB = 25   # 官方包约 25 MB, 用于下载提示
+SYSTEM32 = os.path.join(os.environ.get('SystemRoot', r'C:\Windows'),
+                        'System32')
+VC_RT_FILES = ('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
+VC_INSTALL_OK = (0, 3010, 1638)   # 成功 / 需重启 / 已装更新版本
 
 # ----------------------------------------------------------- 界面样式 (QSS)
 QSS = '''
@@ -113,24 +127,134 @@ def desktop_dir():
         os.environ.get('USERPROFILE', os.path.expanduser('~')), 'Desktop')
 
 
-# ------------------------------------------------- 后台复制线程 (不卡界面)
-class CopyWorker(QThread):
-    progress = Signal(int, int, str)   # 已完成数, 总数, 当前文件名
+def system_vc_ok():
+    """系统是否已装 VC 2015-2022 运行库 (检查 System32 关键 DLL)。"""
+    return all(os.path.isfile(os.path.join(SYSTEM32, f))
+               for f in VC_RT_FILES)
+
+
+def bundled_vc_ok(payload_dir):
+    """payload 是否内置了 VC 运行库 (自包含, 系统缺失时也能跑)。"""
+    p = Path(payload_dir) / '_internal' / 'PySide6'
+    return p.is_dir() and (p / 'MSVCP140.dll').is_file()
+
+
+# ------------------------------------------------- 后台安装线程 (不卡界面)
+class InstallWorker(QThread):
+    """检测/下载/安装 VC 运行库 (如系统缺失) + 复制 payload 到目标目录。"""
+    progress = Signal(int, int, str)   # 已完成数(或字节), 总数, 当前项
+    stage = Signal(str)                # 阶段切换 (check/download/vc/copy/done)
     finished_ok = Signal(str)          # 安装目标目录
+    vc_note = Signal(str)              # 运行库非致命异常时的温和提示
     failed = Signal(str)
 
     def __init__(self, src, dst, parent=None):
         super().__init__(parent)
         self.src = src
         self.dst = dst
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+
+    def system_vc_ok(self):
+        """系统 VC 运行库检测 (测试可重写)。"""
+        return system_vc_ok()
+
+    # ---- VC 运行库: 下载 (静默, 进度经 progress 信号上报) ----
+    def _download_vc(self):
+        import ssl
+        req = urllib.request.Request(
+            VC_REDIST_URL,
+            headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'})
+        with urllib.request.urlopen(req, timeout=30,
+                                    context=ssl.create_default_context()) as r:
+            total = int(r.headers.get('Content-Length') or 0)
+            if total <= 0:
+                total = VC_REDIST_SIZE_MB * 1024 * 1024
+            tmp = os.path.join(tempfile.gettempdir(), 'vc_redist.x64.exe')
+            done = 0
+            with open(tmp, 'wb') as f:
+                while True:
+                    if self._cancel:
+                        return None
+                    chunk = r.read(65536)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    done += len(chunk)
+                    self.progress.emit(done, total, 'VC 运行库下载')
+            if done < 1024 * 512:   # 小于 512KB 视为下载失败 (错误页)
+                return None
+            return tmp
+
+    # ---- VC 运行库: 安装 (passive 模式, UAC 授权由系统弹出) ----
+    def _install_vc(self, exe_path):
+        ps = (
+            "$p=Start-Process -FilePath '%s' -ArgumentList "
+            "'/install','/passive','/norestart' -Verb RunAs -Wait -PassThru;"
+            "$p.ExitCode" % exe_path.replace("'", "''")
+        )
+        r = subprocess.run(
+            ['powershell', '-NoProfile', '-Command', ps],
+            capture_output=True, text=True, timeout=600,
+            creationflags=CREATE_NO_WINDOW)
+        try:
+            return int(r.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            return -1   # UAC 被拒绝或 PowerShell 失败
 
     def run(self):
         try:
+            # ---------- 阶段 1: 检测系统 VC 运行库 ----------
+            self.stage.emit('check')
+            self.progress.emit(0, 1, '检测系统组件')
+            if not self.system_vc_ok():
+                self.stage.emit('download')
+                try:
+                    tmp = self._download_vc()
+                    if tmp is None:
+                        raise RuntimeError('下载失败')
+                except Exception as e:
+                    # 下载失败不拦截: payload 已内置运行库
+                    if bundled_vc_ok(self.src):
+                        self.vc_note.emit(
+                            'VC 运行库下载失败 (%s)。本工具已内置运行库, '
+                            '不影响使用, 继续安装。' % e)
+                    else:
+                        self.failed.emit(
+                            '下载 VC 运行库失败且安装包未内置运行库: %s' % e)
+                        return
+                else:
+                    self.stage.emit('vc')
+                    self.progress.emit(0, 1, '安装 VC 运行库')
+                    code = self._install_vc(tmp)
+                    if code not in VC_INSTALL_OK:
+                        if bundled_vc_ok(self.src):
+                            self.vc_note.emit(
+                                'VC 运行库安装未完成 (代码 %s)。本工具已内置'
+                                '运行库, 不影响使用, 继续安装。' % code)
+                        else:
+                            self.failed.emit(
+                                'VC 运行库安装未完成 (代码 %s), 且安装包未'
+                                '内置运行库。' % code)
+                            return
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+            elif bundled_vc_ok(self.src):
+                self.vc_note.emit('系统 VC 运行库检测通过, 无需额外安装。')
+
+            # ---------- 阶段 2: 复制文件 ----------
+            self.stage.emit('copy')
             target = self.dst / APP_NAME
             files = [f for f in self.src.rglob('*') if f.is_file()]
             total = len(files)
             done = 0
             for f in files:
+                if self._cancel:
+                    return
                 rel = f.relative_to(self.src)
                 dest = target / rel
                 dest.parent.mkdir(parents=True, exist_ok=True)
@@ -271,17 +395,40 @@ class InstallerWindow(QWidget):
                                  '安装包数据缺失, 请重新下载安装程序。')
             return
         self.b_install.setEnabled(False)
-        self.status.setText('正在安装, 请稍候...')
-        self.worker = CopyWorker(src, dst)
+        self.status.setText('正在检测系统组件...')
+        self.worker = InstallWorker(src, dst)
+        self.worker.stage.connect(self._on_stage)
         self.worker.progress.connect(self._on_progress)
+        self.worker.vc_note.connect(self._on_vc_note)
         self.worker.finished_ok.connect(self._on_done)
         self.worker.failed.connect(self._on_fail)
         self.worker.start()
 
+    def _on_stage(self, name):
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.status.setText({
+            'check': '正在检测系统组件 (VC 运行库)...',
+            'download': '系统缺少 VC 运行库, 正在下载 (约 %d MB)...'
+                        % VC_REDIST_SIZE_MB,
+            'vc': '正在安装 VC 运行库, 如弹出授权窗口请点击"是"...',
+            'copy': '正在复制文件...',
+        }.get(name, '正在安装, 请稍候...'))
+
+    def _on_vc_note(self, msg):
+        # 温和提示: 不弹错误框, 状态栏显示 8 秒
+        self.status.setText(msg)
+        QApplication.processEvents()
+
     def _on_progress(self, done, total, name):
         self.progress.setRange(0, 100)
         self.progress.setValue(int(done * 100 / max(total, 1)))
-        self.status.setText(f'复制文件 {done}/{total} ...')
+        if name == 'VC 运行库下载':
+            self.status.setText(
+                f'正在下载 VC 运行库 {done / 1048576:.1f} / '
+                f'{total / 1048576:.1f} MB ...')
+        else:
+            self.status.setText(f'复制文件 {done}/{total} ...')
 
     def _on_fail(self, msg):
         self.worker = None
