@@ -141,11 +141,9 @@ dp_before = win3.panes[0].source.decoded_pts()
 assert dp_before is not None and dp_before > 1.0, \
     "前置条件失败: 解码应已推进到 1.2s 之后 (当前 %s)" % dp_before
 
-# 模拟循环回绕竞态: UI 在同一事件轮次 pause->play, 但线程仍在旧 _play_from
-# 内 (mode 一直是 playing, 新 play 命令由运行中的 _play_from 处理)
-win3.pause()
-win3._clock_t = 0.0
-win3.play()
+# 模拟入/出点回绕: 解码线程仍在旧 _play_from 内运行(mode 一直是 playing),
+# UI 直接下发新的起点 play 命令(与新 _loop_wrap_play 一致的调用方式)
+win3.panes[0].source.request_play(0.0)
 t0 = time.time()
 ok = False
 while time.time() - t0 < 5:

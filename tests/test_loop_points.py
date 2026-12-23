@@ -183,16 +183,23 @@ assert abs(win._clock_t - 5.0) < 1e-6, 'play 未跳到入点: %s' % win._clock_t
 assert stub.source.played and abs(stub.source.played[-1][1] - 5.0) < 1e-6
 win.pause()
 
-# _on_tick 越过出点 -> pause + 时钟回入点 + play
+# _on_tick 越过出点 -> 时钟回入点 + 各路 request_play(入点) + 等首帧栅栏同步起步
+win.pause()
 win._clock_t = 9.995
+win.playing = True
 win._last_tick_ms = win._elapsed.elapsed() - 1000  # dt 钳到上限 0.1s
-calls = []
-win.pause = lambda: calls.append('pause')
-win.play = lambda: calls.append('play')
+stub.source.played.clear()
 win._on_tick()
-assert calls == ['pause', 'play'], calls
 assert abs(win._clock_t - 5.0) < 1e-6, win._clock_t
-print('5. 循环播放 OK: 越过出点(%0.2f) -> 回到入点(%.2f) 且保持播放' %
+assert stub.source.played == [('play', 5.0)], \
+    '回绕应让各路重新定位到入点: %r' % (stub.source.played,)
+assert win._start_barrier == {0}, \
+    '回绕应进入起步栅栏(等所有分屏首帧就绪): %r' % (win._start_barrier,)
+assert win.playing, '回绕后应保持播放态'
+win._finish_start_barrier()          # 所有分屏首帧就绪 -> 统一起步
+assert win._start_barrier is None
+win.pause()
+print('5. 循环播放 OK: 越过出点(%0.2f) -> 回到入点(%.2f), 首帧就绪后统一起步' %
       (win._loop_out, win._clock_t))
 
 # ---- 6. 绘制不崩溃 + 全屏条共享状态 ----

@@ -305,6 +305,8 @@ class VideoSource(QObject):
         self._cmd = queue.Queue()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self.mode = "idle"               # idle / seeking / playing / eof
+        self._can_resume = False         # 解码线程是否停留在播放现场(可暂停续播)
+        self._parked = False             # 解码线程是否正停车等 resume/play/seek
         self._decoded_pts = None         # 最新解码到的 pts (线程写, UI 读)
         # 实时码率: 解码线程记录每个 packet 的 (归一化 pts, size), UI 按
         # 播放头位置取最近 1 秒视频时间内的字节和换算 kbps。按 PTS 而非
@@ -332,6 +334,18 @@ class VideoSource(QObject):
         # display_at 的消费规则之外, 缓存被 seek 帧占位导致爬行被背压节流
         self._clear_frames()
         self._cmd.put(("play", float(t)))
+
+    def request_resume(self, t):
+        """暂停后接着播: 不 seek、不清帧缓存, 解码线程从停车处继续解码。
+
+        返回 True 表示已沿用现有解码现场续播(秒起播); 返回 False 时调用方
+        需改用 request_play(t) 重新定位 (刚 seek 过 / 已到 EOF / 线程未就绪)。
+        """
+        if not self._can_resume or self.mode != "idle":
+            return False
+        self.mode = "playing"
+        self._cmd.put(("resume", float(t)))
+        return True
 
     def stop(self):
         self.mode = "idle"   # 打断播放/背压循环, 保证线程能取到 stop 命令
@@ -528,8 +542,17 @@ class VideoSource(QObject):
             self.statusChanged.emit(self.idx, "eof")
 
     def _do_play_cmd(self, ctn, st, tb, arg):
-        """执行播放命令 (解码异常由 _run 统一兜底)。"""
-        self._play_from(ctn, st, tb, arg)
+        """执行播放命令 (解码异常由 _run 统一兜底)。
+
+        _can_resume 在 _play_from 整个生命周期(含暂停停车)内为 True,
+        退出(seek/EOF/停止/换片)后立刻清掉, UI 据此决定能否原地续播。
+        """
+        self._can_resume = True
+        try:
+            self._play_from(ctn, st, tb, arg)
+        finally:
+            self._can_resume = False
+            self._parked = False
         if self.mode == "playing":
             self.mode = "eof"
             self.statusChanged.emit(self.idx, "eof")
@@ -594,10 +617,10 @@ class VideoSource(QObject):
     def _play_from(self, ctn, st, tb, t):
         """从归一化时间 t 开始顺序解码, 持续 append 到帧缓存(带背压), 直到新命令/EOF。
 
-        收到新的 play 命令时重新定位到新起点 (外层循环重跑) ——
-        入/出点循环回绕时 UI 在同一事件轮次内 pause->play, mode 翻回
-        playing 前线程可能仍在旧 _play_from 里; 若用 continue 吞掉请求,
-        会继续从出点附近解码, 而滑块已回到入点按实时前进 (进度对不上)。
+        收到新的 play 命令时重新定位到新起点 (外层循环重跑)。
+        暂停(mode=idle)时不退出线程: 保留 demux 生成器与解码器现场停车
+        (_park_paused), 收到 resume 后从暂停处接着解码 —— 免去重新 seek
+        定位, 暂停后按播放秒续播; 暂停期间收到的 play/seek/stop 照常处理。
         解码异常不在此捕获, 上抛 _run 统一做硬解->软解兜底。
         """
         while True:
@@ -616,7 +639,20 @@ class VideoSource(QObject):
             # (packet.pts, packet.size) 收进批次, 随帧推进记录到窗口。
             demux = ctn.demux(st)
             restart = False
-            while self.mode == "playing":
+            while True:
+                if self.mode != "playing":
+                    # 暂停: 不退出、不 seek, 保留解码现场停车等命令
+                    action, arg = self._park_paused()
+                    if action == "resume":
+                        continue          # 原地续播: 用同一个 demux 接着解
+                    if action == "seek":
+                        self._do_seek_in_play(ctn, st, tb, arg)
+                        return
+                    if action == "play":
+                        t = arg
+                        restart = True
+                        break
+                    return                # stop
                 try:
                     kind, arg = self._cmd.get_nowait()
                 except queue.Empty:
@@ -625,28 +661,21 @@ class VideoSource(QObject):
                     self.mode = "idle"
                     return
                 if kind == "seek":
-                    self.mode = "seeking"
-                    st_t, st_gen = arg
-                    arr, pts = self._decode_at(ctn, st, tb, st_t)
-                    self._clear_bitrate()
-                    if arr is not None:
-                        self._decoded_pts = pts
-                        self._push(pts, arr)
-                        self.frameReady.emit(self.idx, pts, st_gen)
-                        # 同 _do_seek_cmd: UI 可能在 seek 期间下发了新的播放
-                        # 请求, 不覆盖 mode=playing (seek 后的帧由 display_at
-                        # 自然显示)
-                        if self.mode != "playing":
-                            self.mode = "idle"
-                    else:
-                        self.mode = "eof"
-                        self.statusChanged.emit(self.idx, "eof")
+                    self._do_seek_in_play(ctn, st, tb, arg)
                     return
                 if kind == "play":
-                    # 新的播放请求(循环回绕/重新起播): 重新定位到新起点
+                    # 新的播放请求(重新起播/入出点回绕): 重新定位到新起点
                     t = arg
                     restart = True
                     break
+                if kind == "resume":
+                    continue              # 已在播放中, 忽略(暂停瞬间下发的续播)
+                # 背压: 缓存满时等 UI 消费再解下一帧。暂停续播恢复时缓存
+                # 可能仍是满的 —— 若不在此先等, 续播首包会把最靠近播放头
+                # 的那帧挤掉(_push 超限丢最旧), 续播瞬间跳一帧
+                if len(self.frames) >= FRAME_CACHE:
+                    time.sleep(0.004)
+                    continue
                 # 取一个 packet: 记录其 size, 再解出该 packet 里的帧。
                 # 一个 packet 可能解出多帧(B 帧重排), 也可能 0 帧, 故用内层
                 # 生成器逐个取帧; 帧的 pts 与 packet 一致, 用同一时间基准。
@@ -670,6 +699,52 @@ class VideoSource(QObject):
                     time.sleep(0.004)
             if not restart:
                 return
+
+    def _park_paused(self):
+        """暂停停车: 停在命令队列上等命令, 返回 (action, arg)。
+
+        不清帧缓存、不做 seek, demux 生成器与解码器状态原样保留:
+        收到 resume 后回到 _play_from 用同一个 demux 继续解码(秒续播);
+        期间收到 play(重新起播)/seek/stop 按各自语义处理。
+        """
+        self._parked = True
+        try:
+            while True:
+                try:
+                    kind, arg = self._cmd.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                if kind == "stop":
+                    self.mode = "idle"
+                    return "stop", None
+                if kind == "resume":
+                    self.mode = "playing"
+                    return "resume", arg
+                if kind == "play":
+                    return "play", arg
+                if kind == "seek":
+                    self.mode = "seeking"
+                    return "seek", arg
+        finally:
+            self._parked = False
+
+    def _do_seek_in_play(self, ctn, st, tb, arg):
+        """播放中收到 seek: 定位目标帧入缓存; 调用方随后返回命令循环。"""
+        self.mode = "seeking"
+        st_t, st_gen = arg
+        arr, pts = self._decode_at(ctn, st, tb, st_t)
+        self._clear_bitrate()
+        if arr is not None:
+            self._decoded_pts = pts
+            self._push(pts, arr)
+            self.frameReady.emit(self.idx, pts, st_gen)
+            # 同 _do_seek_cmd: UI 可能在 seek 期间下发了新的播放请求,
+            # 不覆盖 mode=playing (seek 后的帧由 display_at 自然显示)
+            if self.mode != "playing":
+                self.mode = "idle"
+        else:
+            self.mode = "eof"
+            self.statusChanged.emit(self.idx, "eof")
 
     def _push(self, pts, arr):
         with self.frames_lock:
@@ -2017,6 +2092,8 @@ class CompareWindow(QMainWindow):
             self._hw_mode = _saved_hw
         self.duration = 0.0
         self.playing = False
+        self._resume_ok = False        # 上次停止是"暂停"而非 seek/跳转: 可按续播方案起播
+        self._start_barrier = None     # 播放起步栅栏: set(pane idx) 等各自首帧就绪
         self._clock_t = 0.0
         self._elapsed = QElapsedTimer()
         self._t0 = 0.0
@@ -2280,6 +2357,13 @@ class CompareWindow(QMainWindow):
         self._barrier_timer.timeout.connect(
             lambda: self._flush_display(keep_pending=True))
 
+        # 播放起步栅栏: 起播/入出点回绕时等所有分屏的首帧就绪, 统一渲染后
+        # 再启动时钟, 避免快路先播慢路晚几帧再追齐。超时兜底防个别路卡死。
+        self._start_barrier_timer = QTimer(self)
+        self._start_barrier_timer.setSingleShot(True)
+        self._start_barrier_timer.setInterval(3000)
+        self._start_barrier_timer.timeout.connect(self._finish_start_barrier)
+
         # 解码看门狗: 分屏处于 ready 但迟迟没有第一帧时 ——
         # ① 解码线程已静默退出(异常路径之外死亡) -> 立即重建解码源;
         # ② 线程活着但 >12s 无画面(网络盘卡死/驱动挂起等) -> 重建解码源;
@@ -2412,6 +2496,8 @@ class CompareWindow(QMainWindow):
 
     def clear_videos(self):
         self.pause()
+        self._resume_ok = False
+        self._cancel_start_barrier()
         for p in self.panes:
             p.clear_source()
         for w in self.videos:
@@ -2483,6 +2569,8 @@ class CompareWindow(QMainWindow):
 
     def rebuild_panes(self):
         self.pause()
+        self._resume_ok = False         # 分屏重建后旧解码现场作废
+        self._cancel_start_barrier()
         self._wipe_pane = None           # 旧分割视图随布局清理一并销毁
         for p in self.panes:
             p.clear_source()
@@ -2776,6 +2864,13 @@ class CompareWindow(QMainWindow):
         # 播放中: 由 _on_tick 的统一渲染点显示, 严格跟主时钟节奏。
         # gen 匹配: 快速连续 seek 时, 旧 seek 迟到的完成通知不算数,
         # 否则会错误满足新栅栏、提前刷新出旧帧。
+        if (self._start_barrier is not None and idx in self._start_barrier
+                and gen is None):
+            # 起播/回绕首帧就绪(frameReady 的 gen=None 即 _play_from 起步帧)
+            self._start_barrier.discard(idx)
+            if not self._start_barrier:
+                self._finish_start_barrier()
+            return
         if self._barrier_pending is not None and idx in self._barrier_pending:
             if gen is None or gen == self._barrier_gen:
                 self._barrier_pending.discard(idx)
@@ -2793,6 +2888,11 @@ class CompareWindow(QMainWindow):
                     pane._status = "eof"
             pane.update()
         # 出错/EOF 的路不会再发 frameReady, 从栅栏中移除以免白等
+        if (self._start_barrier is not None and idx in self._start_barrier
+                and (status.startswith("error") or status == "eof")):
+            self._start_barrier.discard(idx)
+            if not self._start_barrier:
+                self._finish_start_barrier()
         if self._barrier_pending is not None and idx in self._barrier_pending:
             self._barrier_pending.discard(idx)
             if not self._barrier_pending:
@@ -2912,24 +3012,40 @@ class CompareWindow(QMainWindow):
     def play(self):
         if self.playing or not self._active_panes():
             return
+        jumped = False
         if self.duration > 0 and self._clock_t >= self.duration - 1e-3:
             self._clock_t = 0.0
+            jumped = True
         # 入/出点循环: 起点不在 [入, 出) 区间时从入点开始
         # (出点=片尾时同样覆盖"播完从头"的逻辑)
         if self._loop_active() and not (
                 self._loop_in <= self._clock_t < self._loop_out):
             self._clock_t = self._loop_in
+            jumped = True
         self.playing = True
         self.btn_play.setIcon(self._ic_pause)
         self.btn_play_fs.setText('⏸')
         self._t0 = self._clock_t
         self._elapsed.restart()
         self._last_tick_ms = None
+        fresh = []
         for p, m in self._active_panes():
             p._status = "ready"
-            p._play_t0 = self._clock_t   # 追帧过滤: 起步前旧帧不显示
-            p.source.request_play(self._clock_t)
+            # 暂停后续播: 解码线程停在暂停现场, 不清缓存不 seek, 直接接着解
+            if (not jumped and self._resume_ok
+                    and p.source.request_resume(self._clock_t)):
+                p._play_t0 = None        # 续播缓存里全是后续帧, 无需追帧过滤
+            else:
+                p._play_t0 = self._clock_t   # 追帧过滤: 起步前旧帧不显示
+                p.source.request_play(self._clock_t)
+                fresh.append(p.idx)
+        self._resume_ok = False
         self._tick.start()
+        if fresh:
+            # 有需要重新定位的分屏: 等它们首帧就绪再统一渲染起步(同步启动)
+            self._begin_start_barrier(fresh)
+        else:
+            self._cancel_start_barrier()
         # 播放启动等待提示: 画面真正动起来(_on_tick 有新帧)前, 超 300ms 弹浮窗
         self._play_pending = True
         self._seek_tip_t0 = time.monotonic()
@@ -2939,6 +3055,8 @@ class CompareWindow(QMainWindow):
         if not self.playing:
             return
         self.playing = False
+        self._resume_ok = True           # 暂停(而非跳转): 下次播放优先原地续播
+        self._cancel_start_barrier()
         self.btn_play.setIcon(self._ic_play)
         self.btn_play_fs.setText('▶')
         self._tick.stop()
@@ -2949,6 +3067,65 @@ class CompareWindow(QMainWindow):
         self._play_tip_timer.stop()
         if self._seek_tip.isVisible() and self._seek_tip_kind == 'play':
             self._hide_seek_tip()
+
+    # ---------------- 播放起步栅栏(同步启动) ----------------
+    def _begin_start_barrier(self, idxs):
+        """起播/入出点回绕: 等这些分屏的首帧就绪(或超时)再统一渲染放行时钟。"""
+        self._start_barrier = set(idxs)
+        self._start_barrier_timer.start()
+
+    def _cancel_start_barrier(self):
+        self._start_barrier = None
+        self._start_barrier_timer.stop()
+
+    def _finish_start_barrier(self):
+        """所有分屏首帧就绪(或超时兜底): 统一渲染首帧, 时钟从起点开始走。"""
+        if self._start_barrier is None:
+            return
+        self._start_barrier = None
+        self._start_barrier_timer.stop()
+        if not self.playing:
+            return
+        changed = []
+        for p, m in self._active_panes():
+            p._play_t0 = None            # 首帧到位, 放行后续帧
+            if p.display_at(self._clock_t):
+                changed.append(p)
+        if changed:
+            self._repaint_changed(changed)
+        # 起步等待时间不计入播放时钟: 下一 tick dt=0 从起点重新起步
+        self._last_tick_ms = None
+        self._elapsed.restart()
+        if self._play_pending:
+            self._play_pending = False
+            self._play_tip_timer.stop()
+            if self._seek_tip.isVisible() and self._seek_tip_kind == 'play':
+                self._hide_seek_tip()
+
+    def _loop_wrap_play(self):
+        """入/出点循环回绕: 所有分屏先各自定位到入点首帧, 全部就绪后统一起步。"""
+        self._clock_t = self._loop_in
+        self._resume_ok = False
+        self._play_pending = False
+        self._play_tip_timer.stop()
+        if self._seek_tip.isVisible() and self._seek_tip_kind == 'play':
+            self._hide_seek_tip()
+        self._elapsed.restart()
+        self._last_tick_ms = None
+        ms = int(self._clock_t * 1000)
+        for s in (self.slider, self.slider_fs):
+            s.blockSignals(True)
+            s.setValue(ms)
+            s.blockSignals(False)
+        self._update_time_label()
+        fresh = []
+        for p, m in self._active_panes():
+            p._status = "ready"
+            p._play_t0 = self._clock_t
+            p.source.request_play(self._clock_t)
+            fresh.append(p.idx)
+        if fresh:
+            self._begin_start_barrier(fresh)
 
     def seek_all(self, t):
         """所有视频 seek 到时间 t(暂停状态下)。
@@ -2983,6 +3160,8 @@ class CompareWindow(QMainWindow):
         self._barrier_gen = gen
         self._barrier_pending = {p.idx for p in actives}
         self._barrier_timer.start()
+        self._resume_ok = False          # 跳转后不能再原地续播
+        self._cancel_start_barrier()
         for p in actives:
             p._status = "ready"
             p.source.request_seek(targets[p.idx], gen)
@@ -3032,6 +3211,8 @@ class CompareWindow(QMainWindow):
         self._seek_to(targets)
 
     def _on_tick(self):
+        if self._start_barrier is not None:
+            return   # 起步栅栏等待中: 时钟不前进, 等所有分屏首帧就绪统一起步
         # ---- 同步优先于实时: 时钟步进推进 ----
         # 每 tick 最多前进一个 tick 间隔(约等于实时), 且不超过最慢一路的
         # 解码进度 + 半帧。解码跟不上时整体慢放, 绝不快进追赶。
@@ -3062,9 +3243,7 @@ class CompareWindow(QMainWindow):
         # 入/出点循环: 播放越过出点 -> 回到入点继续 (重新走 play 链路,
         # 保证所有路从入点同步起播)
         if (self._loop_active() and t >= self._loop_out - 1e-6):
-            self.pause()
-            self._clock_t = self._loop_in
-            self.play()
+            self._loop_wrap_play()
             return
         changed = []
         for p, m in self._active_panes():
