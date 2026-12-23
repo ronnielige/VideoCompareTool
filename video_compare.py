@@ -26,13 +26,15 @@ from PySide6.QtCore import (Qt, QTimer, QElapsedTimer, Signal, QObject, QRectF,
                             QPointF, QSettings, QSize, QEvent, QRect,
                             QMimeData, QPropertyAnimation, QEasingCurve,
                             Property)
-from PySide6.QtGui import QImage, QPainter, QColor, QFont, QFontMetrics, QKeySequence, QShortcut, QPalette, QPixmap, QIcon, QCursor, QDrag
+from PySide6.QtGui import (QImage, QPainter, QColor, QFont, QFontMetrics,
+                           QKeySequence, QShortcut, QPalette, QPixmap, QIcon,
+                           QCursor, QDrag, QPainterPath)
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QGridLayout, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QSlider, QFileDialog, QSizePolicy, QListWidget,
     QListWidgetItem, QCheckBox, QFrame, QSplitter, QAbstractItemView,
     QDialog, QTextBrowser, QStyle, QToolTip, QRadioButton, QButtonGroup,
-    QStyleOptionSlider,
+    QStyleOptionSlider, QMessageBox,
 )
 
 # 共享主题模块位于两级目录之上(两个对比工具共用同一份美化代码)
@@ -42,7 +44,7 @@ if _THEME_PARENT not in sys.path:
 from ui_theme import ThemeController, build_qss, load_theme, transport_icon, get_colors
 
 APP_NAME = "视频对比工具"
-APP_VERSION = "1.0.0.2"     # 重大更新后由用户指定升级
+APP_VERSION = "1.0.0.3"     # 重大更新后由用户指定升级
 MAX_PANES = 9
 LOW_MEM_THRESHOLD_MB = 500   # 系统可用内存低于此值时新分屏暂不自动加载(等用户强行加载)
 FRAME_CACHE = 3          # 每路帧缓存上限(播放时解码线程领先上限)
@@ -136,6 +138,230 @@ def system_free_mem_mb():
     return None
 
 
+# ------------------------------------------------------------ 主观打分 (PRAP 模型)
+# Topaz prap-3 auto-params 网络 (prap-v3-fp32.onnx), 与图片对比工具同模型/同口径:
+#   输入 auto6params/input:0, NHWC [1,H,W,6] (两帧 RGB 拼接; 满帧同帧重复两遍)
+#   输出 [1,6]: preBlur(-1..1), noise/details/halo/blur/compression(0..1)
+# 视频工具只在暂停状态调用 (播放中多路解码 + 推理同时跑会严重争抢 CPU)。
+PRAP_DIMS = ['preBlur', 'noise', 'details', 'halo', 'blur', 'compression']
+PRAP_SHORT = {'compression': 'comp'}
+PRAP_INPUT_NAME = 'auto6params/input:0'
+PRAP_ONNX_NAME = 'prap-v3-fp32.onnx'
+PRAP_4K_W = 3840        # ≤4K 整帧一次推理; 更大按 4K 分块逐块推理取平均
+PRAP_4K_H = 2160
+_prap_session = None    # 懒加载的 CPU 会话 (仅打分 worker 线程使用, 串行调用)
+_prap_failed = False    # 会话加载失败只尝试一次
+_prap_sess_lock = threading.Lock()
+
+
+def prap_model_path():
+    """查找打分模型: 打包后 exe 同目录或 _internal (_MEIPASS) / 源码运行时脚本同目录。"""
+    bases = []
+    if getattr(sys, 'frozen', False):
+        bases.append(Path(sys.executable).parent)
+        meipass = getattr(sys, '_MEIPASS', None)
+        if meipass:
+            bases.append(Path(meipass))
+    else:
+        bases.append(Path(__file__).parent)
+    for base in bases:
+        p = base / PRAP_ONNX_NAME
+        if p.exists():
+            return p
+    return None
+
+
+def prap_check_error():
+    """开启打分前的快速自检: 返回错误说明; None 表示可以尝试打分。"""
+    if prap_model_path() is None:
+        return ('未找到内置打分模型 (%s)\n请确认模型文件随程序一起分发'
+                % PRAP_ONNX_NAME)
+    try:
+        import onnxruntime  # noqa: F401
+    except Exception:
+        return 'onnxruntime 运行时加载失败, 无法调用主观打分'
+    return None
+
+
+def get_prap_session():
+    """懒加载 onnxruntime CPU 会话; 失败只尝试一次并返回 None。"""
+    global _prap_session, _prap_failed
+    with _prap_sess_lock:
+        if _prap_session is not None:
+            return _prap_session
+        if _prap_failed:
+            return None
+        p = prap_model_path()
+        if p is None:
+            _prap_failed = True
+            return None
+        try:
+            import onnxruntime as ort
+            so = ort.SessionOptions()
+            so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            # 限系统一半线程 (留线程给 UI / 解码), 实测全核反而因争用更慢
+            so.intra_op_num_threads = max(1, (os.cpu_count() or 8) // 2)
+            so.inter_op_num_threads = 1
+            _prap_session = ort.InferenceSession(
+                str(p), so, providers=['CPUExecutionProvider'])
+        except Exception:
+            _prap_failed = True
+            return None
+        return _prap_session
+
+
+def prap_tile_rects(w, h, max_w=None, max_h=None):
+    """>4K 帧分块: 均匀切 nx×ny 网格, 每块 ≤ 4K, 合起来恰好覆盖整帧。
+
+    该网络对分辨率敏感 (valid padding 卷积 + GAP), 不降采样, 逐块全分辨率
+    推理取 6 维平均; 单次推理峰值内存压到 ~0.9GB。
+    """
+    if max_w is None:
+        max_w = PRAP_4K_W
+    if max_h is None:
+        max_h = PRAP_4K_H
+    nx = max(1, math.ceil(w / max_w))
+    ny = max(1, math.ceil(h / max_h))
+    rects = []
+    for j in range(ny):
+        y0 = round(j * h / ny)
+        y1 = round((j + 1) * h / ny)
+        for i in range(nx):
+            x0 = round(i * w / nx)
+            x1 = round((i + 1) * w / nx)
+            rects.append((x0, y0, x1 - x0, y1 - y0))
+    return rects
+
+
+def _prap_rgb_array(img):
+    """QImage(RGB888) -> HxWx3 float32 (0..1), 处理 bytesPerLine 行对齐。"""
+    w, h = img.width(), img.height()
+    arr = np.frombuffer(img.constBits(), np.uint8).reshape(h, img.bytesPerLine())
+    return arr[:, :w * 3].reshape(h, w, 3).astype(np.float32) / 255.0
+
+
+def prap_score_qimage(img):
+    """打分线程: QImage -> 六维分数 (dims, vals) 或 None。"""
+    sess = get_prap_session()
+    if sess is None or img is None or img.isNull():
+        return None
+    if img.format() != QImage.Format.Format_RGB888:
+        img = img.convertToFormat(QImage.Format.Format_RGB888).copy()
+    w, h = img.width(), img.height()
+    if w <= PRAP_4K_W and h <= PRAP_4K_H:
+        a = _prap_rgb_array(img)
+        x = np.concatenate([a, a], axis=2)[None]   # [1,H,W,6]: 同帧重复两遍
+        out = sess.run(None, {PRAP_INPUT_NAME: np.ascontiguousarray(x)})[0]
+        vals = out[0]
+    else:
+        rects = prap_tile_rects(w, h)
+        acc = np.zeros(6, np.float64)
+        for x0, y0, tw, th in rects:
+            sub = img.copy(x0, y0, tw, th)
+            a = _prap_rgb_array(sub)
+            x = np.concatenate([a, a], axis=2)[None]
+            acc += sess.run(None, {PRAP_INPUT_NAME: np.ascontiguousarray(x)})[0][0]
+        vals = acc / len(rects)
+    return (PRAP_DIMS, [round(float(v), 4) for v in vals])
+
+
+def prap_score_frame(arr):
+    """打分线程: 一帧 BGRA ndarray (解码线程产出, 显示布局 RGB32) -> 分数。"""
+    if arr is None:
+        return None
+    if get_prap_session() is None:
+        return None
+    h, w = arr.shape[:2]
+    qimg = QImage(arr.data, w, h, arr.strides[0], QImage.Format.Format_RGB32)
+    return prap_score_qimage(qimg)
+
+
+def prap_score_icon(fg):
+    """矢量自绘的「主观打分」星形图标 (QSS 管不到按钮图标颜色, 由调用方传入)。"""
+    pm = QPixmap(20, 20)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    path = QPainterPath()
+    cx, cy, ro, ri = 10.0, 10.6, 8.3, 3.5
+    for i in range(10):
+        ang = -math.pi / 2 + i * math.pi / 5
+        r = ro if i % 2 == 0 else ri
+        x, y = cx + r * math.cos(ang), cy + r * math.sin(ang)
+        if i == 0:
+            path.moveTo(x, y)
+        else:
+            path.lineTo(x, y)
+    path.closeSubpath()
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(fg))
+    p.drawPath(path)
+    p.end()
+    return QIcon(pm)
+
+
+# ---- 分屏内分数表绘制 (样式与图片对比工具一致: 上行维度名, 下行数值) ----
+def _prap_col_layout(data, pt=8):
+    dims, vals = data
+    f = QFont(); f.setPointSize(pt)
+    fm = QFontMetrics(f)
+    head = [PRAP_SHORT.get(d, d) for d in dims]
+    nums = [('%.2f' % v) if v == v else '--' for v in vals]
+    col_w = [max(fm.horizontalAdvance(head[i]), fm.horizontalAdvance(nums[i])) + 8
+             for i in range(len(head))]
+    rh = fm.height() + 3
+    return f, head, nums, col_w, rh
+
+
+def prap_table_width(data):
+    return sum(_prap_col_layout(data)[3])
+
+
+def draw_prap_table(p, data, x0, bottom, widget_w):
+    """底部两行列对齐的 PRAP 分数表: 上行维度名(灰), 下行数值(白), 半透明黑底。"""
+    for pt in (8, 7):    # 分屏较窄时缩一号字号, 尽量少遮挡画面
+        f, head, nums, col_w, rh = _prap_col_layout(data, pt)
+        total = sum(col_w)
+        if x0 + total <= widget_w - 4 or pt == 7:
+            break
+    y0 = bottom - 2 * rh
+    p.save()
+    p.fillRect(QRectF(x0, y0, total, 2 * rh), QColor(0, 0, 0, 150))
+    p.setFont(f)
+    cx = x0
+    for i, w in enumerate(col_w):
+        p.setPen(QColor(150, 160, 172))
+        p.drawText(QRectF(cx, y0, w, rh), Qt.AlignRight | Qt.AlignVCenter, head[i])
+        p.setPen(QColor(235, 235, 235))
+        p.drawText(QRectF(cx, y0 + rh, w, rh),
+                   Qt.AlignRight | Qt.AlignVCenter, nums[i])
+        cx += w
+    p.restore()
+
+
+def prap_pending_width(text='正在计算主观打分…'):
+    f = QFont(); f.setPointSize(8)
+    return QFontMetrics(f).horizontalAdvance(text) + 12
+
+
+def draw_prap_pending(p, x0, bottom, text='正在计算主观打分…', align_right=False):
+    """打分进行中的提示框: "正在计算主观打分…" (分数出来前显示)。"""
+    f = QFont(); f.setPointSize(8)
+    fm = QFontMetrics(f)
+    w = fm.horizontalAdvance(text) + 12
+    rh = fm.height() + 3
+    if align_right:
+        x0 -= w
+    y0 = bottom - rh
+    p.save()
+    p.fillRect(QRectF(x0, y0, w, rh), QColor(0, 0, 0, 150))
+    p.setPen(QColor(150, 205, 255))
+    p.setFont(f)
+    p.drawText(QRectF(x0 + 6, y0, w - 6, rh),
+               Qt.AlignLeft | Qt.AlignVCenter, text)
+    p.restore()
+
+
 # ------------------------------------------------------------ 帮助窗口
 _HELP_STYLE = (
     '<style>'
@@ -167,10 +393,23 @@ _HELP_HTML = _HELP_STYLE + '''
 <li><b>跨屏准星</b>：鼠标所在分屏的内容位置，在其他分屏的相同内容点显示橙色定位准星（圆圈+十字），方便对齐比较。</li>
 <li><b>缩放徽章</b>：每个分屏右下角显示相对该路视频原生像素的缩放比例。</li>
 <li><b>实时帧率 / 码率</b>：播放中每个分屏右上角显示实测显示帧率（绿色 fps）与实时码率（青色 kbps 徽章），按最近 1 秒视频时间内的 packet 字节数统计、每秒更新一次，暂停/帧进时隐藏。</li>
+<li><b>主观打分（仅暂停时）</b>：暂停后点工具栏 ★ 按钮，用内置 PRAP 模型给各分屏当前画面打分，六维分数显示在分屏左下角；播放中 ★ 按钮禁用（解码+推理并发太耗性能），暂停即自动重算（详见下方「主观打分」章节）。</li>
 <li><b>多分辨率归一</b>：分辨率不同的视频自动以最高分辨率为基准归一，画面内容区域一致。</li>
 <li><b>内存保护</b>：系统可用内存低于 500MB 时，新勾选的分屏暂不自动解码，分屏内显示提示和「强行加载」按钮，由用户决定是否加载（加载后可能卡顿）。</li>
 <li><b>解码设置</b>：工具栏 ⚙ 按钮（帮助按钮左侧）弹出浮窗，可切换<b>软解 / 自动分配 / 指定硬解后端</b>（NVDEC/QSV/AMF/D3D11VA/DXVA2）。自动分配会把各路视频分摊到不同硬解设备，降低整机 CPU 占用；分屏左上角标题实时显示本路解码方式（绿色=硬解如 NVDEC，灰色 CPU=软解）。</li>
 <li><b>全屏对比</b>：F11 只保留分屏，F11 或 Esc 退出。</li>
+</ul>
+
+<h2>主观打分</h2>
+<ul>
+<li><b>是什么</b>：工具栏星形 ★ 按钮调用内置 PRAP 打分模型（与图片文件夹对比工具同一个 <code>prap-v3-fp32.onnx</code>，口径一致、分数可直接对比），对每个分屏<b>当前暂停画面</b>计算六个维度的画质分数：<b>preBlur（前段模糊）/ noise（噪声）/ details（细节）/ halo（光晕）/ blur（模糊）/ compression（压缩损伤）</b>。分数表画在各分屏<b>左下角</b>（两行：上行维度名、下行数值，半透明黑底），多路超分 / 压缩结果谁好谁差一眼可见。</li>
+<li><b>仅暂停状态可用</b>：播放中 ★ 按钮自动置灰禁用——多路视频播放本身要解 4K 帧，再叠加多路模型推理会严重抢占 CPU、把播放拖卡，所以播放中不调用打分。需要打分请先暂停（空格 / ‖ 按钮）。</li>
+<li><b>操作</b>：暂停后点 ★（按钮高亮为蓝色），各分屏左下角先显示「正在计算主观打分…」，算完自动替换为六维分数表；再次点 ★ 取消高亮即关闭打分并清除所有分数。</li>
+<li><b>逐帧打分</b>：打分开启期间，暂停下按 ← / → 帧进帧退、拖进度条、点击跳转后，画面一变旧分数自动清除并对新画面重新打分；同一帧的结果会缓存（来回切回已算过的帧秒显，不重复计算）。</li>
+<li><b>自动跟随暂停</b>：打分开启时从暂停点继续播放，分数自动隐藏、按钮置灰；再次暂停后自动对新画面重新打分，无需再点按钮。</li>
+<li><b>AB 分割模式</b>：两路分割视图下 A / B 两侧分别打分，分数表显示在各自底角（缩放徽章上方一行），与分屏模式口径相同。</li>
+<li><b>性能与精度</b>：CPU 推理，限用系统一半线程 + 低优先级 + 一次只算一路（逐帧串行排队），后台线程执行，打分期间界面缩放 / 平移仍可操作；≤4K（3840×2160）整帧全分辨率推理，超过 4K 自动按 4K 分块逐块推理取平均（不降采样，避免分数失真）。实测 4K 单帧约 1~2 秒、1080p 约 0.2 秒，多路 4K 会依次排队出分，先算完的分屏先显示。</li>
+<li><b>依赖说明</b>：打分模型 <code>prap-v3-fp32.onnx</code> 与 onnxruntime 运行时随安装包一起分发；若模型缺失或运行时加载失败，点击 ★ 会提示原因且不会开启打分。</li>
 </ul>
 
 <h2>快捷键</h2>
@@ -959,6 +1198,9 @@ class VideoPane(QWidget):
         self._disp = None                # (pts, ndarray) 当前显示帧
         self._pm_pts = None
         self._pm = None                  # 当前帧的 QPixmap(设备优化格式, 绘制零转换)
+        self._prap_vals = None           # 主观打分结果 (dims, vals) 或 None
+        self._prap_pending = False       # 该帧打分任务已提交、尚未返回
+        self._prap_key = None            # 分数/提示对应的帧缓存键
         self._frames = []
         self._frames_lock = threading.Lock()
         self._play_t0 = None             # 播放起点(追帧过滤用), pause/seek 时清除
@@ -1049,6 +1291,9 @@ class VideoPane(QWidget):
         self._disp = None
         self._pm = None
         self._pm_pts = None
+        self._prap_vals = None
+        self._prap_pending = False
+        self._prap_key = None
         self._deferred_meta = None
         self._lowmem_msg = ""
         self._load_btn.setVisible(False)
@@ -1453,7 +1698,33 @@ class VideoPane(QWidget):
             p.setPen(QColor(120, 190, 255))
             p.setFont(f2)
             p.drawText(bx + 6, by + 14, txt)
+        self._draw_prap_overlay(p)
         self._draw_hover_marker(p)
+
+    def _draw_prap_overlay(self, p):
+        """主观打分: 左下角显示六维分数表 / 计算中提示 (仅暂停态有内容)。"""
+        if self._prap_vals is None and not self._prap_pending:
+            return
+        f8 = QFont(); f8.setPointSize(8)
+        fm8 = QFontMetrics(f8)
+        badge_w = 0
+        if self._disp is not None:
+            z = self._draw_rect()[4] * self._virt_scale()
+            ztxt = "%.1f%%" % (z * 100) if z < 0.995 else "%.0f%%" % (z * 100)
+            badge_w = fm8.horizontalAdvance(ztxt) + 12
+        x0 = 6
+        if self._prap_vals is not None:
+            tw = prap_table_width(self._prap_vals)
+            bottom = self.height() - 6
+            if x0 + tw > self.width() - badge_w - 16:
+                bottom -= 24          # 与右下角缩放徽章横向重叠: 上移一行
+            draw_prap_table(p, self._prap_vals, x0, bottom, self.width())
+        else:
+            tw = prap_pending_width()
+            bottom = self.height() - 6
+            if x0 + tw > self.width() - badge_w - 16:
+                bottom -= 24
+            draw_prap_pending(p, x0, bottom)
 
 
 # ============================================================ 分割对比(2 视频)
@@ -1605,7 +1876,23 @@ class WipePane(QWidget):
                 p.setPen(QColor(120, 230, 140))
                 p.setFont(f2)
                 p.drawText(int(fx) + 6, 39, ftxt)
+        self._draw_prap_overlay(p)
         self._draw_hover_marker(p)
+
+    def _draw_prap_overlay(self, p):
+        """AB 分割模式主观打分: A 左下 / B 右下, 各在自身缩放徽章上方一行。"""
+        W, H = float(self.width()), float(self.height())
+        bottom = H - 30          # 缩放徽章行(底边 H-5, 高 19)上方留 6px 间隙
+        for pt, align_right in ((self.pa, False), (self.pb, True)):
+            if pt._prap_vals is not None:
+                tw = prap_table_width(pt._prap_vals)
+                x0 = (W - 6 - tw) if align_right else 6
+                draw_prap_table(p, pt._prap_vals, x0, bottom, self.width())
+            elif pt._prap_pending:
+                if align_right:
+                    draw_prap_pending(p, W - 6, bottom, align_right=True)
+                else:
+                    draw_prap_pending(p, 6, bottom)
 
     # ---- 交互 ----
     def wheelEvent(self, ev):
@@ -2040,6 +2327,8 @@ class SeekSlider(QSlider):
 
 # ============================================================ 主窗口
 class CompareWindow(QMainWindow):
+    prapScored = Signal(object, object)   # (帧 key, (epoch, 结果|None)) 后台打分完成
+
     # QSplitter 的 sizes() 不能直接动画, 用伪属性驱动每帧 setSizes()
     def _left_width_get(self):
         return int(getattr(self, '_left_anim_w', 0))
@@ -2085,6 +2374,15 @@ class CompareWindow(QMainWindow):
         # 持久化设置(QSettings, Windows 下存注册表): 记住上次打开视频的目录
         self._settings = QSettings("ArcVideoTools", "VideoCompareTool")
         self._last_dir = self._settings.value("last_dir", "", str) or ""
+        # ---- 主观打分 (暂停态 PRAP 实时打分) ----
+        self._prap_on = False             # 打分模式开关 (★ 按钮高亮); 播放中不生效
+        self._prap_cache = {}             # 帧 key -> (dims, vals)
+        self._prap_queued = set()         # 已提交后台、尚未返回的帧 key
+        self._prap_epoch = 0              # 跳转/起播/关闭自增: 旧任务结果只入缓存不显示
+        self._prap_inbox = queue.Queue()  # 后台串行打分队列 (epoch, key, ndarray)
+        self._prap_thread = None
+        self._prap_err_shown = False
+        self.prapScored.connect(self._on_prap_score)
         # 解码方式: None=软解(默认), 'auto'=自动分配, 或指定后端名; 跨启动记忆
         self._hw_mode = None
         _saved_hw = self._settings.value("hwMode", "", str)
@@ -2214,6 +2512,22 @@ class CompareWindow(QMainWindow):
         self.btn_fs.setToolTip('全屏对比模式: 只保留分屏 (F11 进入, F11 或 Esc 退出)')
         self.btn_fs.clicked.connect(self.toggle_fullscreen_mode)
         tool.addWidget(self.btn_fs)
+        # 主观打分按钮 (星形纯图标, 不占文字和进度条宽度): 仅暂停时可用
+        self._ic_score_on = prap_score_icon('#ffffff')   # 开启(蓝底)时白星
+        self._ic_score_off = prap_score_icon(c['text_2'])
+        self.btn_score = QPushButton()
+        self.btn_score.setObjectName('btnScore')
+        self.btn_score.setCheckable(True)
+        self.btn_score.setIcon(self._ic_score_off)
+        self.btn_score.setIconSize(QSize(18, 18))
+        self.btn_score.setFixedWidth(30)
+        self.btn_score.setCursor(Qt.PointingHandCursor)
+        self.btn_score.setToolTip(
+            '主观打分 (暂停时可用): 调用内置 PRAP 模型对当前暂停画面\n'
+            '逐分屏打分, 六维分数显示在各分屏左下角。\n'
+            '播放中不调用(太耗性能), 请先暂停; 再次点击关闭并清除分数')
+        self.btn_score.clicked.connect(self._on_score_btn)
+        tool.addWidget(self.btn_score)
         # 解码设置按钮(齿轮): 点击弹出浮窗配置软解/自动分配/指定硬解后端。
         # 默认软解: GPU 解码引擎通常只有 1 个, 多路并发硬解会排队;
         # 自动分配模式会把各路分摊到不同后端, 尽量都跑硬解
@@ -2252,8 +2566,8 @@ class CompareWindow(QMainWindow):
         # 统一工具栏按钮高度: 全部垂直 Expanding, 取同一布局高度
         # (纯图标按钮 sizeHint 偏高, 文字按钮偏矮, 锁死任意高度都会错位)
         for b in (self.btn_toggle_left, self.btn_play, b_prev, b_next,
-                  self.btn_split, self.btn_fs, self.btn_hw, b_help,
-                  self.btn_theme):
+                  self.btn_split, self.btn_fs, self.btn_score, self.btn_hw,
+                  b_help, self.btn_theme):
             sp = b.sizePolicy()
             sp.setVerticalPolicy(QSizePolicy.Expanding)
             b.setSizePolicy(sp)
@@ -2509,6 +2823,11 @@ class CompareWindow(QMainWindow):
         self._clock_t = 0.0
         self._loop_in = None
         self._loop_out = None
+        # 主观打分: 清空缓存与任务, 回到未开启状态
+        self._stop_prap_display()
+        self._prap_cache.clear()
+        self.btn_score.setChecked(False)
+        self._sync_score_icon()
         self.slider.setRange(0, 0)
         self._update_time_label()
         self.rebuild_panes()
@@ -3098,6 +3417,9 @@ class CompareWindow(QMainWindow):
                 changed.append(p)
         if changed:
             self._repaint_changed(changed)
+        # 暂停态 seek/步进到齐渲染后: 打分模式开着则对刚显示的新帧补打/秒显缓存
+        if self._prap_on and not self.playing and self._barrier_pending is None:
+            self._refresh_prap_display()
 
     def _repaint_changed(self, panes):
         """只重绘画面有变化的分屏(按需重绘)。
@@ -3125,10 +3447,12 @@ class CompareWindow(QMainWindow):
             self._wipe_pane.update()
 
     def _on_transport_theme(self, theme):
-        """主题切换后重画帧步进图标, 保持与按钮文字色一致。"""
+        """主题切换后重画帧步进/打分图标, 保持与按钮文字色一致。"""
         fg = get_colors()['text_2']
         self._btn_prev.setIcon(transport_icon('prev', fg))
         self._btn_next.setIcon(transport_icon('next', fg))
+        self._ic_score_off = prap_score_icon(fg)
+        self._sync_score_icon()
 
     def toggle_play(self):
         if self.playing:
@@ -3152,6 +3476,11 @@ class CompareWindow(QMainWindow):
         self.playing = True
         self.btn_play.setIcon(self._ic_pause)
         self.btn_play_fs.setText('⏸')
+        # 播放中不调用主观打分 (避免与多路解码争抢 CPU): 按钮置灰并隐藏分数
+        self._drop_prap_jobs()         # 作废在途/排队打分任务
+        self.btn_score.setEnabled(False)
+        self._sync_score_icon()
+        self._clear_prap_views()
         self._t0 = self._clock_t
         self._elapsed.restart()
         self._last_tick_ms = None
@@ -3195,6 +3524,193 @@ class CompareWindow(QMainWindow):
         self._play_tip_timer.stop()
         if self._seek_tip.isVisible() and self._seek_tip_kind == 'play':
             self._hide_seek_tip()
+        # 暂停后可打分: 按钮恢复; 打分模式开着则自动对当前帧补打 (延后到
+        # 本轮事件结束, 若紧接着是 seek/步进由栅栏完成后的刷新统一处理)
+        self.btn_score.setEnabled(True)
+        self._sync_score_icon()
+        if self._prap_on:
+            QTimer.singleShot(0, self._refresh_prap_display)
+
+    # ---------------- 主观打分 (暂停态 PRAP, 播放中禁用) ----------------
+    def _sync_score_icon(self):
+        """★ 图标按状态配色: 开启且可用=白星(蓝底), 其余=主题灰星。"""
+        b = getattr(self, 'btn_score', None)
+        if b is None:
+            return
+        active = self._prap_on and b.isEnabled()
+        b.setIcon(self._ic_score_on if active else self._ic_score_off)
+
+    def _frame_prap_key(self, pane):
+        """分屏当前显示帧的缓存键; 无显示帧返回 None。"""
+        if pane._disp is None:
+            return None
+        pts, arr = pane._disp
+        h, w = arr.shape[:2]
+        meta = pane.meta or {}
+        path = meta.get('path') or getattr(pane, '_video_path', '')
+        return (str(path), round(float(pts), 6), int(w), int(h))
+
+    def _on_score_btn(self, checked):
+        """★ 按钮: 暂停状态下开关主观打分 (播放中拒绝调用)。"""
+        if checked:
+            if self.playing:
+                self.btn_score.setChecked(False)
+                self._sync_score_icon()
+                self.statusBar().showMessage('播放中不调用主观打分, 请先暂停', 4000)
+                return
+            err = prap_check_error()
+            if err:
+                self.btn_score.setChecked(False)
+                self._sync_score_icon()
+                QMessageBox.warning(self, '主观打分', err)
+                return
+            self._prap_on = True
+            self._prap_err_shown = False
+            self._sync_score_icon()
+            self.statusBar().showMessage(
+                '主观打分: 正在对当前暂停画面打分, 结果显示在各分屏左下角', 4000)
+            self._refresh_prap_display()
+        else:
+            self._stop_prap_display()
+            self.statusBar().showMessage('主观打分已关闭', 3000)
+
+    def _stop_prap_display(self):
+        """关闭打分: 作废排队任务并清除各分屏分数/提示 (已算好的帧缓存保留)。"""
+        self._prap_on = False
+        self._drop_prap_jobs()
+        self._sync_score_icon()
+        self._clear_prap_views()
+
+    def _clear_prap_views(self):
+        """清除各分屏上显示的打分结果/提示 (不改缓存, 不动开关状态)。"""
+        changed = False
+        for p, _m in self._active_panes():
+            if (getattr(p, '_prap_vals', None) is not None
+                    or getattr(p, '_prap_pending', False)):
+                p._prap_vals = None
+                p._prap_pending = False
+                changed = True
+                if p.isVisible():
+                    p.update()
+        if self._wipe_pane is not None and changed:
+            self._wipe_pane.update()
+
+    def _refresh_prap_display(self):
+        """按各分屏当前显示帧刷新打分显示: 命中缓存秒显, 未命中提交后台任务。"""
+        if not self._prap_on or self.playing:
+            return
+        if self._slider_dragging or self._seek_timer.isActive():
+            return    # 拖动进度条期间不抢先打分, 松手定位完成后再统一刷新
+        if self._barrier_pending is not None or _prap_failed:
+            return
+        new_jobs = 0
+        for p, _m in self._active_panes():
+            if p._disp is None:
+                continue
+            key = self._frame_prap_key(p)
+            if key is None:
+                continue
+            if key != p._prap_key:
+                p._prap_key = key
+                p._prap_vals = None
+                p._prap_pending = False
+            if p._prap_vals is not None:
+                continue
+            cached = self._prap_cache.get(key)
+            if cached is not None:
+                p._prap_vals = cached
+                p._prap_pending = False
+                if p.isVisible():
+                    p.update()
+                continue
+            if key in self._prap_queued:
+                if not p._prap_pending:
+                    p._prap_pending = True
+                    if p.isVisible():
+                        p.update()
+                continue
+            p._prap_pending = True
+            self._prap_queued.add(key)
+            if new_jobs == 0:
+                self._ensure_prap_worker()
+            new_jobs += 1
+            # 任务持有该帧 ndarray 引用: 后台线程据此建 QImage, 无需主线程拷贝
+            self._prap_inbox.put((self._prap_epoch, key, p._disp[1]))
+            if p.isVisible():
+                p.update()
+        if new_jobs and self._wipe_pane is not None:
+            self._wipe_pane.update()
+
+    def _drop_prap_jobs(self):
+        """作废在途/排队打分任务: 推进 epoch 并清空队列 (释放待打分帧内存)。"""
+        self._prap_epoch += 1
+        self._prap_queued.clear()
+        while True:
+            try:
+                self._prap_inbox.get_nowait()
+            except queue.Empty:
+                break
+
+    def _ensure_prap_worker(self):
+        th = getattr(self, '_prap_thread', None)
+        if th is None or not th.is_alive():
+            self._prap_thread = threading.Thread(
+                target=self._prap_worker, daemon=True)
+            self._prap_thread.start()
+
+    def _prap_worker(self):
+        """后台线程: 串行推理 (一次只算一路, 峰值内存 ~0.9GB, 低优先级)。"""
+        try:
+            import ctypes
+            ctypes.windll.kernel32.SetThreadPriority(
+                ctypes.windll.kernel32.GetCurrentThread(), -1)   # BELOW_NORMAL
+        except Exception:
+            pass
+        while True:
+            epoch, key, arr = self._prap_inbox.get()
+            if epoch != self._prap_epoch:
+                continue             # 已跳转/起播/关闭: 旧帧任务直接丢弃
+            r = None
+            try:
+                r = prap_score_frame(arr)
+            except Exception:
+                r = None
+            try:
+                self.prapScored.emit(key, (epoch, r))
+            except RuntimeError:
+                return               # 主窗口已销毁
+
+    def _prap_cache_put(self, key, result):
+        if len(self._prap_cache) > 128:    # 简单限容, 防长时间浏览膨胀
+            self._prap_cache.clear()
+        self._prap_cache[key] = result
+
+    def _on_prap_score(self, key, payload):
+        """主线程: 打分完成 -> 入缓存; 仍是当前帧/仍开启时回填显示。"""
+        epoch, result = payload
+        if epoch != self._prap_epoch:
+            # 旧任务: 结果仍按帧缓存 (切回同一帧可直接显示), 不回填当前画面
+            if result is not None:
+                self._prap_cache_put(key, result)
+            return
+        self._prap_queued.discard(key)
+        if result is not None:
+            self._prap_cache_put(key, result)
+        elif not self._prap_err_shown:
+            self._prap_err_shown = True
+            self.statusBar().showMessage(
+                '主观打分失败: 模型或 onnxruntime 加载异常, 详见帮助', 8000)
+        hit = False
+        for p, _m in self._active_panes():
+            if self._frame_prap_key(p) != key:
+                continue
+            p._prap_pending = False
+            p._prap_vals = result
+            hit = True
+            if p.isVisible():
+                p.update()
+        if hit and self._wipe_pane is not None:
+            self._wipe_pane.update()
 
     # ---------------- 播放起步栅栏(同步启动) ----------------
     def _begin_start_barrier(self, idxs):
@@ -3283,6 +3799,7 @@ class CompareWindow(QMainWindow):
         if not actives:
             return
         self._clock_t = max(targets[p.idx] for p in actives)
+        self._drop_prap_jobs()          # 作废在途打分任务(旧帧), 渲染后重算新帧
         self._seek_gen += 1
         gen = self._seek_gen
         self._barrier_gen = gen
