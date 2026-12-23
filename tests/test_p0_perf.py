@@ -59,7 +59,7 @@ def main():
     win = vc.CompareWindow()
     win._hw_mode = None
     win.resize(1200, 760)
-    win.add_paths(vids)
+    win.add_paths(vids, rebuild=False)   # 不自建默认两路, 一次性按 3 路新建
     win._batch_loading = True
     for w in win.videos:
         w.checkbox.setChecked(False)

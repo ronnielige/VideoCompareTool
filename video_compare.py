@@ -2567,28 +2567,74 @@ class CompareWindow(QMainWindow):
         if self._wipe_pane is not None and self._wipe_pane is not src:
             self._wipe_pane.set_hover(ref)
 
-    def rebuild_panes(self):
-        self.pause()
-        self._resume_ok = False         # 分屏重建后旧解码现场作废
+    def rebuild_panes(self, force_reload=False):
+        """按勾选情况调整分屏。
+
+        默认增量复用: 仍被勾选且已加载的分屏保留原 VideoPane/解码源/帧缓存
+        与当前画面 —— 勾选新视频、取消勾选、拖动排序或切换分割视图时,
+        原来在播的分屏不被暂停、不重新定位、不重建解码线程; 只新建新增的
+        视频分屏、销毁被取消的分屏并重排网格。force_reload=True(切换解码
+        方式)才全部销毁重建。
+        """
+        ws = self.checked_widgets()[:MAX_PANES]
+        n = len(ws)
+        was_playing = self.playing
+        old_panes = list(self.panes)
+        reuse = [None] * n
+        if not force_reload:
+            # 按路径匹配可复用的旧分屏(同一路径勾了多条时依次消费)
+            used = set()
+            for i, w in enumerate(ws):
+                for q in old_panes:
+                    if id(q) in used:
+                        continue
+                    if getattr(q, '_video_path', None) != w.path:
+                        continue
+                    reuse[i] = q
+                    used.add(id(q))
+                    break
+        keep_ids = {id(q) for q in reuse if q is not None}
+        if force_reload or n == 0:
+            self.pause()                # 全量重建/清空: 回到暂停态
         self._cancel_start_barrier()
-        self._wipe_pane = None           # 旧分割视图随布局清理一并销毁
-        for p in self.panes:
-            p.clear_source()
-            self.pane_layout.removeWidget(p)
-            p.deleteLater()
-        self.panes.clear()
-        self.metas = []
+        if not force_reload:
+            # 旧 seek 栅栏的下标随重建/重排失效; 暂停态稍后对新建或未完成
+            # 定位的分屏重新 seek, 复用分屏保持画面与现场不动
+            self._barrier_pending = None
+            self._barrier_timer.stop()
+        else:
+            self._resume_ok = False
+        # 旧分割视图先销毁(重建后按需重建)
+        if self._wipe_pane is not None:
+            self.pane_layout.removeWidget(self._wipe_pane)
+            if self._wipe_pane in self.vs.watchers:
+                self.vs.watchers.remove(self._wipe_pane)
+            self._wipe_pane.hide()
+            self._wipe_pane.deleteLater()
+            self._wipe_pane = None
+        # 清空布局但保留复用分屏(下面按新网格重新加入)
         while self.pane_layout.count():
-            it = self.pane_layout.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
+            self.pane_layout.takeAt(0)
+        # 销毁不再需要的旧分屏(连同解码线程)
+        for q in old_panes:
+            if id(q) in keep_ids:
+                continue
+            q.clear_source()
+            self.pane_layout.removeWidget(q)
+            if q in self.vs.watchers:
+                self.vs.watchers.remove(q)
+            q.hide()
+            q.deleteLater()
+        for q in reuse:
+            if q is not None:
+                self.pane_layout.removeWidget(q)
+        self.panes = []
+        self.metas = []
         for c in range(self.pane_layout.columnCount()):
             self.pane_layout.setColumnStretch(c, 0)
         for r in range(self.pane_layout.rowCount()):
             self.pane_layout.setRowStretch(r, 0)
 
-        ws = self.checked_widgets()[:MAX_PANES]
-        n = len(ws)
         # 内存保护: 开局整体判定一次(分割模式两路共用单屏, 无法各自放按钮,
         # 内存不足时退回普通分屏, 让每个分屏都能独立提示/强行加载)
         free0 = system_free_mem_mb()
@@ -2604,15 +2650,19 @@ class CompareWindow(QMainWindow):
             self.btn_split.setVisible(n == 2)
             self.btn_split.setEnabled(n == 2)
             self.btn_split.setChecked(split)
-        # 重建分屏: 旧 watcher 已销毁, 清空后由新 pane 在 __init__ 重新注册
-        self.vs.watchers.clear()
+
         dur_new = 0.0
         ok_metas = []
-        for w in ws:
-            try:
-                meta = open_video_meta(w.path)
-            except Exception:
-                meta = None
+        for i, w in enumerate(ws):
+            q = reuse[i]
+            meta = None
+            if q is not None:
+                meta = q.meta if q.meta is not None else q._deferred_meta
+            if meta is None:
+                try:
+                    meta = open_video_meta(w.path)
+                except Exception:
+                    meta = None
             ok_metas.append(meta)
             if meta and meta["duration"]:
                 dur_new = max(dur_new, meta["duration"])
@@ -2635,6 +2685,7 @@ class CompareWindow(QMainWindow):
         self.slider_fs.setValue(int(self._clock_t * 1000))
         self.slider_fs.blockSignals(False)
 
+        new_active = []      # 本次新建/重新加载、需要起播或定位的分屏
         if n:
             if split:
                 cols = rows = 1          # 分割模式: 单个合成视图占满
@@ -2642,10 +2693,21 @@ class CompareWindow(QMainWindow):
                 cols = max(1, math.ceil(math.sqrt(n)))
                 rows = math.ceil(n / cols)
             for i in range(n):
-                pane = VideoPane(i, self.vs, self.step, self.pane_host)
-                pane._force_cb = self._force_load_pane
-                self.panes.append(pane)
+                w = ws[i]
                 meta = ok_metas[i]
+                pane = reuse[i]
+                fresh = pane is None
+                if fresh:
+                    pane = VideoPane(i, self.vs, self.step, self.pane_host)
+                    pane._force_cb = self._force_load_pane
+                    pane._video_path = w.path
+                    pane.hoverMoved.connect(self.on_hover_moved)
+                else:
+                    pane.idx = i
+                    pane._video_path = w.path
+                    if pane.source is not None:
+                        pane.source.idx = i
+                self.panes.append(pane)
                 self.metas.append(meta)
                 # 先把分屏放进布局(分割模式则隐藏), 再做加载分支 ——
                 # 加载失败/内存不足时用 continue 跳过后续步骤, 分屏仍须可见,
@@ -2655,7 +2717,14 @@ class CompareWindow(QMainWindow):
                     # 分割模式: 分屏隐藏不显示, 只负责解码与帧缓存
                     pane.hide()
                 else:
+                    pane.show()
                     self.pane_layout.addWidget(pane, r, c)
+                # 复用分屏: 已有解码源(播放/暂停现场)或内存保护延迟状态 -> 保持原样
+                if not fresh:
+                    if pane.source is not None:
+                        continue
+                    if pane._deferred_meta is not None:
+                        continue
                 if meta is None:
                     pane._status = "error"
                     pane._err = "无法打开视频"
@@ -2676,7 +2745,9 @@ class CompareWindow(QMainWindow):
                 src.statusChanged.connect(self._on_source_status)
                 src.hwStarted.connect(self._on_hw_started)
                 pane.set_source(src, meta)
-                pane.hoverMoved.connect(self.on_hover_moved)
+                pane._err = ""
+                pane._load_retries = 0
+                new_active.append(pane)
             if split:
                 self._wipe_pane = WipePane(self.panes[0], self.panes[1],
                                            self.vs, self.step, self.pane_host)
@@ -2686,7 +2757,37 @@ class CompareWindow(QMainWindow):
                 self.pane_layout.setColumnStretch(c, 1)
             for r in range(rows):
                 self.pane_layout.setRowStretch(r, 1)
-            self.seek_all(self._clock_t)
+
+            if was_playing and not force_reload:
+                # 播放中勾选变化: 原来在播的分屏继续播(不暂停、不 seek、不清缓存),
+                # 新加载的分屏从当前时钟起播, 直接加入同一播放节奏
+                self._last_tick_ms = None
+                for p, _m in self._active_panes():
+                    p._play_t0 = None
+                    if p in new_active:
+                        p._status = "ready"
+                        p._play_t0 = self._clock_t
+                        p.source.request_play(self._clock_t)
+                if not self._tick.isActive():
+                    self._tick.start()
+            else:
+                # 暂停态: 只对新建/重新加载(及重建前定位未完成)的分屏 seek,
+                # 已有暂停分屏保留当前画面与解码现场不动
+                if force_reload:
+                    self.seek_all(self._clock_t)
+                else:
+                    # 重建前定位未完成的分屏(其栅栏已被清掉)需重新下发 seek
+                    mid_seek = [p for p, _m in self._active_panes()
+                                if p.source.mode == "seeking"]
+                    if new_active or mid_seek:
+                        targets = {}
+                        for p in new_active + mid_seek:
+                            m = self.metas[p.idx]
+                            tt = self._clock_t
+                            if m and m["duration"]:
+                                tt = min(tt, max(m["duration"] - 1e-3, 0.0))
+                            targets[p.idx] = tt
+                        self._seek_to(targets)
         else:
             self.metas = []
         self._update_time_label()
@@ -2763,13 +2864,15 @@ class CompareWindow(QMainWindow):
 
     def _on_hw_toggled(self, _idx=None):
         """切换解码方式: 重建解码源, rebuild_panes 末尾按当前时钟 seek_all 恢复画面。"""
-        self.rebuild_panes()
+        self.rebuild_panes(force_reload=True)
 
     def _on_hw_started(self, idx, backend):
         """某一路解码线程就绪: 更新分屏标题解码徽章, 硬解时状态栏提示。"""
-        if 0 <= idx < len(self.panes):
-            self.panes[idx]._hw_backend = backend
-            self.panes[idx].update()
+        pane = self._pane_for_signal(idx)
+        if pane is not None:
+            pane._hw_backend = backend
+            pane.update()
+            idx = pane.idx
         if backend:
             self.statusBar().showMessage(
                 '第 %d 路使用 GPU 硬解 (%s)' % (idx + 1, backend), 3000)
@@ -2858,12 +2961,34 @@ class CompareWindow(QMainWindow):
                 return m["fps"]
         return 30.0
 
+    def _pane_for_signal(self, idx):
+        """按信号来源对象定位分屏。
+
+        勾选变化/排序会重排分屏数组并改写 idx; 解码线程在途信号携带的
+        可能是旧 idx, 因此优先按 sender(解码源)对象匹配当前分屏。
+        来源已被移除(取消勾选/重建)时返回 None, 其迟到信号直接丢弃。
+        """
+        src = self.sender()
+        if src is not None:
+            for p in self.panes:
+                if p.source is src:
+                    return p
+            if isinstance(src, VideoSource):
+                return None
+        if 0 <= idx < len(self.panes):
+            return self.panes[idx]
+        return None
+
     def _on_frame_ready(self, idx, pts, gen=None):
         # 帧只入缓存, 不在此处单独绘制(否则解码快的分屏先切画面)。
         # seek 栅栏激活时: 等所有路都到齐后由 _flush_display 统一渲染;
         # 播放中: 由 _on_tick 的统一渲染点显示, 严格跟主时钟节奏。
         # gen 匹配: 快速连续 seek 时, 旧 seek 迟到的完成通知不算数,
         # 否则会错误满足新栅栏、提前刷新出旧帧。
+        pane = self._pane_for_signal(idx)
+        if pane is None:
+            return
+        idx = pane.idx
         if (self._start_barrier is not None and idx in self._start_barrier
                 and gen is None):
             # 起播/回绕首帧就绪(frameReady 的 gen=None 即 _play_from 起步帧)
@@ -2878,15 +3003,17 @@ class CompareWindow(QMainWindow):
                     self._flush_display()
 
     def _on_source_status(self, idx, status):
-        if 0 <= idx < len(self.panes):
-            pane = self.panes[idx]
-            if status.startswith("error"):
-                pane._status = "error"
-                pane._err = status[6:]
-            elif status == "eof":
-                if pane._status == "ready":
-                    pane._status = "eof"
-            pane.update()
+        pane = self._pane_for_signal(idx)
+        if pane is None:
+            return
+        idx = pane.idx
+        if status.startswith("error"):
+            pane._status = "error"
+            pane._err = status[6:]
+        elif status == "eof":
+            if pane._status == "ready":
+                pane._status = "eof"
+        pane.update()
         # 出错/EOF 的路不会再发 frameReady, 从栅栏中移除以免白等
         if (self._start_barrier is not None and idx in self._start_barrier
                 and (status.startswith("error") or status == "eof")):
@@ -3032,8 +3159,9 @@ class CompareWindow(QMainWindow):
         for p, m in self._active_panes():
             p._status = "ready"
             # 暂停后续播: 解码线程停在暂停现场, 不清缓存不 seek, 直接接着解
-            if (not jumped and self._resume_ok
-                    and p.source.request_resume(self._clock_t)):
+            # 是否可续播由解码源自身现场决定(_can_resume + 停在 idle);
+            # 勾选新增分屏等只对局部 seek 时, 原有暂停分屏的现场仍可续播
+            if not jumped and p.source.request_resume(self._clock_t):
                 p._play_t0 = None        # 续播缓存里全是后续帧, 无需追帧过滤
             else:
                 p._play_t0 = self._clock_t   # 追帧过滤: 起步前旧帧不显示
