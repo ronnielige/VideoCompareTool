@@ -82,8 +82,8 @@ while time.time() - t0 < 15:
 pane = win2.panes[0]
 assert pane._disp is not None, '旋转视频未出帧'
 pts, arr = pane._disp
-assert arr.shape == (1800, 2400, 3), f'帧形状 {arr.shape} 应为 (1800,2400,3) 横屏'
-print('6. 旋转视频解码帧形状 (1800,2400,3) = 转正后横屏 OK')
+assert arr.shape == (1800, 2400, 4), f'帧形状 {arr.shape} 应为 (1800,2400,4) 横屏(BGRA 32位)'
+print('6. 旋转视频解码帧形状 (1800,2400,4) = 转正后横屏 OK')
 
 # ---------- 3. 帮助按钮图标 ----------
 help_btns = [b for b in win.findChildren(QPushButton)

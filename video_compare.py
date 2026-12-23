@@ -48,7 +48,13 @@ LOW_MEM_THRESHOLD_MB = 500   # 系统可用内存低于此值时新分屏暂不�
 FRAME_CACHE = 3          # 每路帧缓存上限(播放时解码线程领先上限)
 WHEEL_STEP = 1.25        # 滚轮缩放系数
 DRAG_THRESH = 5          # 判定拖动的像素阈值
-DECODE_THREADS = 8       # 每路解码线程数 (h264 帧级多线程)
+DECODE_THREADS = 8       # 单路软解线程数上限 (h264 帧级多线程; 多路时按分屏数自适应)
+FRAME_AV_FMT = 'bgra'    # PyAV 输出 32 位 BGRA, 内存布局 = QImage.Format_RGB32
+# 多路软解时按分屏数分摊 CPU 线程, 避免每路各开 8 线程导致严重超订 (如 9 路 x 8 = 72 线程)
+def decode_threads_for_panes(n_panes):
+    """按当前分屏数计算每路解码线程数: 总解码线程数不超过 CPU 逻辑核数。"""
+    cpu = os.cpu_count() or 8
+    return max(1, min(DECODE_THREADS, cpu // max(1, int(n_panes))))
 HW_BACKENDS_ALL = ('cuda', 'qsv', 'amf', 'd3d11va', 'dxva2', 'd3d12va')
 # 后端 -> 标题徽章显示名 (cuda 是 NVIDIA 的 NVDEC 引擎)
 HW_LABEL = {'cuda': 'NVDEC', 'qsv': 'QSV', 'amf': 'AMF',
@@ -282,17 +288,19 @@ class VideoSource(QObject):
     statusChanged = Signal(int, str)     # pane_idx, 'error:..' / 'eof'
     hwStarted = Signal(int, object)      # pane_idx, 实际解码后端名 (None=软解)
 
-    def __init__(self, idx, meta, frames, frames_lock, hw=None):
+    def __init__(self, idx, meta, frames, frames_lock, hw=None, threads=None):
         super().__init__()
         self.idx = idx
         self.meta = meta
         # 硬解设置: None=软解, 或指定后端名('cuda'/'qsv'/...)。
         # (auto 模式由窗口端先按分屏序号分配好后端名再传入; 打开失败自动换后端/回退软解)
         self._hw = hw
+        # 软解线程数: 窗口按当前分屏数传入自适应值 (未传时按单路上限)
+        self._threads = max(1, int(threads or DECODE_THREADS))
         # 流起始时间(秒): 内部所有 pts 均为归一化值 (原始 PTS - start_time),
         # seek 定位时再加回去换算成容器原始时间
         self._t0 = float(meta.get("start_time", 0.0) or 0.0) if meta else 0.0
-        self.frames = frames             # 与 VideoPane 共享的 list, 元素 (pts, ndarray)
+        self.frames = frames             # 与 VideoPane 共享的 list, 元素 (pts, BGRA ndarray)
         self.frames_lock = frames_lock
         self._cmd = queue.Queue()
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -418,8 +426,8 @@ class VideoSource(QObject):
             cc = st.codec_context
             if hw_used is None:
                 # 软解: 多线程加速; 硬解时 FFmpeg 自行管理, 不设置
-                cc.thread_count = DECODE_THREADS
-                if DECODE_THREADS > 1:
+                cc.thread_count = self._threads
+                if self._threads > 1:
                     cc.thread_type = av.codec.context.ThreadType.FRAME
             self.hwStarted.emit(self.idx, hw_used)   # None=软解 (标题徽章用)
         except Exception as e:
@@ -477,8 +485,8 @@ class VideoSource(QObject):
             ctn = av.open(self.meta["path"])
             st = ctn.streams.video[0]
             cc = st.codec_context
-            cc.thread_count = DECODE_THREADS
-            if DECODE_THREADS > 1:
+            cc.thread_count = self._threads
+            if self._threads > 1:
                 cc.thread_type = av.codec.context.ThreadType.FRAME
             return ctn, st, float(st.time_base)
         except Exception:
@@ -526,6 +534,15 @@ class VideoSource(QObject):
             self.mode = "eof"
             self.statusChanged.emit(self.idx, "eof")
 
+    def _frame_to_array(self, fr):
+        """视频帧 -> 32 位 BGRA ndarray (内存布局对应 QImage.Format_RGB32)。
+
+        用 32 位直出替代 rgb24: QPixmap.fromImage 对 Format_RGB32 是原生拷贝
+        (实测 4K 约 0.3ms), 对 Format_RGB888 需格式转换 (约 8.3ms, 慢 27 倍);
+        多路分屏每帧都要转 QPixmap, 该转换直接决定播放帧率上限。
+        """
+        return np.ascontiguousarray(fr.to_ndarray(format=FRAME_AV_FMT))
+
     def _rotate(self, arr):
         """按元数据旋转角(逆时针度数)转正画面。np.rot90 逆时针 k=1 对应 90°。"""
         r = self.meta.get("rotation", 0) if self.meta else 0
@@ -558,8 +575,7 @@ class VideoSource(QObject):
                     break
                 best, best_pts = fr, pts
             if best is not None:
-                arr = self._rotate(np.ascontiguousarray(
-                    best.to_ndarray(format="rgb24")))
+                arr = self._rotate(self._frame_to_array(best))
                 return arr, best_pts
             if tt <= 0.0:
                 # 已回退到起点仍越过目标 (首帧 pts > t): 接受首帧
@@ -569,8 +585,7 @@ class VideoSource(QObject):
                     for fr in ctn.decode(video=0):
                         pts = (float(fr.pts * tb) - t0
                                if fr.pts is not None else 0.0)
-                        arr = self._rotate(np.ascontiguousarray(
-                            fr.to_ndarray(format="rgb24")))
+                        arr = self._rotate(self._frame_to_array(fr))
                         return arr, pts
                 except Exception:
                     pass
@@ -647,8 +662,7 @@ class VideoSource(QObject):
                 for fr in pkt.decode():
                     pts = (float(fr.pts * tb) - self._t0
                            if fr.pts is not None else pp or 0.0)
-                    arr = self._rotate(np.ascontiguousarray(
-                        fr.to_ndarray(format="rgb24")))
+                    arr = self._rotate(self._frame_to_array(fr))
                     self._decoded_pts = pts
                     self._push(pts, arr)
                 # 背压: 缓存满时等 UI 消费
@@ -1160,10 +1174,35 @@ class VideoPane(QWidget):
         return QPointF(self.width() / 2.0 + (ref.x() - cx) * zoom,
                        self.height() / 2.0 + (ref.y() - cy) * zoom)
 
+    HOVER_MARKER_HALF = 14   # 准星包围盒半宽(px, 圆半径9/十字10/线宽2 + 抗锯齿余量)
+
+    def _hover_marker_rect(self, ref):
+        """准星在分屏坐标下的包围盒(供局部刷新); 无准星/未出帧/在屏外返回空矩形。"""
+        if ref is None or self._disp is None:
+            return QRect()
+        pos = self._ref_to_pos(ref)
+        # 与 _draw_hover_marker 的可见判断一致
+        if not (-30 <= pos.x() <= self.width() + 30
+                and -30 <= pos.y() <= self.height() + 30):
+            return QRect()
+        h = self.HOVER_MARKER_HALF
+        return QRect(int(pos.x()) - h, int(pos.y()) - h, 2 * h + 1, 2 * h + 1)
+
     def set_hover(self, ref):
-        """接收其他分屏广播的鼠标位置 (虚拟坐标), None 表示清除。"""
-        self._hover_ref = QPointF(ref) if ref is not None else None
-        self.update()
+        """接收其他分屏广播的鼠标位置 (虚拟坐标), None 表示清除。
+
+        只局部刷新旧/新准星所在的小方块(约 29x29), 不整屏重绘 ——
+        播放中移动鼠标不再触发所有分屏全量重画, 不会掉帧。
+        """
+        old = self._hover_ref
+        new = QPointF(ref) if ref is not None else None
+        if old == new:      # 同一位置重复广播/连续清除: 无需重绘
+            return
+        old_rect = self._hover_marker_rect(old)
+        self._hover_ref = new
+        dirty = old_rect.united(self._hover_marker_rect(new))
+        if not dirty.isEmpty():
+            self.update(dirty)
 
     def _draw_hover_marker(self, p):
         """跨屏鼠标位置指示: 橙色圆圈 + 十字准星 (与图片对比工具同款)。"""
@@ -1217,18 +1256,18 @@ class VideoPane(QWidget):
 
     # ---------- 绘制 ----------
     def ensure_pixmap(self):
-        """把当前帧 ndarray 转成设备优化的 QPixmap(按 pts 键控, 每帧只转一次)。
+        """把当前帧 32 位 BGRA ndarray 转成设备优化的 QPixmap(按 pts 键控, 每帧只转一次)。
 
         转一次 QPixmap 后缩放/平移期间 paint 直接 drawPixmap 源裁剪绘制,
-        零格式转换 —— 与图片对比工具同一画法(QPixmap.fromImage 是它流畅的
-        关键, 直接画 QImage 每次 paint 都要重复转换整个 4K 帧, 是卡顿根源)。
+        零格式转换 —— QPixmap.fromImage 对 Format_RGB32 原生直转(约 0.3ms/4K),
+        且内部已深拷贝, 不能再 img.copy() (那会白白多拷一份 33MB 帧)。
         WipePane(隐藏分屏不触发 paint)也调用本方法构建。
         """
         pts, arr = self._disp
         if self._pm is None or self._pm_pts != pts:
             h, w = arr.shape[:2]
-            img = QImage(arr.data, w, h, arr.strides[0], QImage.Format.Format_RGB888)
-            self._pm = QPixmap.fromImage(img.copy())
+            img = QImage(arr.data, w, h, arr.strides[0], QImage.Format.Format_RGB32)
+            self._pm = QPixmap.fromImage(img)
             self._pm_pts = pts
         return self._pm
 
@@ -1603,10 +1642,31 @@ class WipePane(QWidget):
         return QPointF(self.width() / 2.0 + (ref.x() - cx) * zoom,
                        self.height() / 2.0 + (ref.y() - cy) * zoom)
 
+    def _hover_marker_rect(self, ref):
+        """准星在分割视图坐标下的包围盒(供局部刷新)。"""
+        if ref is None or self.pa._disp is None or self.pb._disp is None:
+            return QRect()
+        pos = self._ref_to_pos(ref)
+        if not (-30 <= pos.x() <= self.width() + 30
+                and -30 <= pos.y() <= self.height() + 30):
+            return QRect()
+        h = 14
+        return QRect(int(pos.x()) - h, int(pos.y()) - h, 2 * h + 1, 2 * h + 1)
+
     def set_hover(self, ref):
-        """接收其他分屏广播的鼠标位置 (虚拟坐标), None 表示清除。"""
-        self._hover_ref = QPointF(ref) if ref is not None else None
-        self.update()
+        """接收其他视图广播的鼠标位置 (虚拟坐标), None 表示清除。
+
+        与 VideoPane 一致: 只局部刷新旧/新准星所在的小方块, 不整屏重画。
+        """
+        old = self._hover_ref
+        new = QPointF(ref) if ref is not None else None
+        if old == new:      # 同一位置重复广播/连续清除: 无需重绘
+            return
+        old_rect = self._hover_marker_rect(old)
+        self._hover_ref = new
+        dirty = old_rect.united(self._hover_marker_rect(new))
+        if not dirty.isEmpty():
+            self.update(dirty)
 
     def _draw_hover_marker(self, p):
         """跨屏鼠标位置指示: 橙色圆圈 + 十字准星 (与图片对比工具同款)。"""
@@ -2522,7 +2582,8 @@ class CompareWindow(QMainWindow):
                         % (free, LOW_MEM_THRESHOLD_MB))
                     continue
                 src = VideoSource(i, meta, pane._frames, pane._frames_lock,
-                                  hw=self._hw_arg_for_index(i))
+                                  hw=self._hw_arg_for_index(i),
+                                  threads=decode_threads_for_panes(max(1, n)))
                 src.frameReady.connect(self._on_frame_ready)
                 src.statusChanged.connect(self._on_source_status)
                 src.hwStarted.connect(self._on_hw_started)
@@ -2677,7 +2738,8 @@ class CompareWindow(QMainWindow):
         if pane.source is not None or meta is None:
             return
         src = VideoSource(idx, meta, pane._frames, pane._frames_lock,
-                          hw=self._hw_arg_for_index(idx))
+                          hw=self._hw_arg_for_index(idx),
+                          threads=decode_threads_for_panes(max(1, len(self.panes))))
         src.frameReady.connect(self._on_frame_ready)
         src.statusChanged.connect(self._on_source_status)
         src.hwStarted.connect(self._on_hw_started)
@@ -2778,7 +2840,9 @@ class CompareWindow(QMainWindow):
         """停掉旧解码源并为本路重建一个新的 (看门狗自愈/强行加载共用)。"""
         pane.clear_source()          # stop 旧线程 (重试计数保留在 pane 上)
         src = VideoSource(pane.idx, meta, pane._frames, pane._frames_lock,
-                          hw=self._hw_arg_for_index(pane.idx))
+                          hw=self._hw_arg_for_index(pane.idx),
+                          threads=decode_threads_for_panes(
+                              max(1, len(self.panes))))
         src.frameReady.connect(self._on_frame_ready)
         src.statusChanged.connect(self._on_source_status)
         src.hwStarted.connect(self._on_hw_started)
@@ -2801,16 +2865,37 @@ class CompareWindow(QMainWindow):
             self._barrier_pending = None
             self._barrier_timer.stop()
             self._hide_seek_tip()            # 栅栏完成: 收起 seek 等待浮窗
+        changed = []
         for p, m in self._active_panes():
-            p.display_at(self._clock_t)
-        self._repaint_all()
+            if p.display_at(self._clock_t):
+                changed.append(p)
+        if changed:
+            self._repaint_changed(changed)
+
+    def _repaint_changed(self, panes):
+        """只重绘画面有变化的分屏(按需重绘)。
+
+        update() 不是立即重绘, 而是登记脏区由事件循环在同一轮统一绘制:
+        多个分屏同一 tick 变化仍同帧呈现, 但没变化的分屏不再重画整张画面。
+        AB 分割模式下两个解码分屏是隐藏的, 画面由合成视图 WipePane 负责,
+        任一路变化就刷新合成视图一次。
+        """
+        if not panes:
+            return
+        if self._wipe_pane is not None:
+            self._wipe_pane.update()
+            return
+        for p in panes:
+            if p.isVisible():
+                p.update()
 
     def _repaint_all(self):
-        """同一事件轮次内同步重绘所有分屏(repaint 立即执行, 不经事件队列)。"""
+        """强制重绘所有可见视图(布局/主题等整屏变化时用)。"""
         for p, m in self._active_panes():
-            p.repaint()
+            if p.isVisible():
+                p.update()
         if self._wipe_pane is not None:
-            self._wipe_pane.repaint()
+            self._wipe_pane.update()
 
     def _on_transport_theme(self, theme):
         """主题切换后重画帧步进图标, 保持与按钮文字色一致。"""
@@ -2981,10 +3066,10 @@ class CompareWindow(QMainWindow):
             self._clock_t = self._loop_in
             self.play()
             return
-        changed = False
+        changed = []
         for p, m in self._active_panes():
             if p.display_at(t):
-                changed = True
+                changed.append(p)
             if p.needs_frame(t) and p.source.mode == "idle" and p._status != "eof":
                 p.source.request_seek(t)
         if changed:
@@ -2994,13 +3079,16 @@ class CompareWindow(QMainWindow):
                 self._play_tip_timer.stop()
                 if self._seek_tip.isVisible() and self._seek_tip_kind == 'play':
                     self._hide_seek_tip()
-            # 同一 tick 内统一重绘: 所有分屏画面同帧切换(即使某路本 tick
-            # 无新帧, 也与其他路一起重绘旧帧, 保持节奏一致)
-            self._repaint_all()
+            # 同一 tick 内统一刷新: 只重绘本 tick 画面有变化的分屏,
+            # 没新帧的分屏不再白白重画; update 合并到同一轮绘制, 整屏仍同帧切换
+            self._repaint_changed(changed)
+        # 时间文案/滑块只在值变化时更新, 避免每 15ms 触发无关重排与重绘
+        ms = int(t * 1000)
         for s in (self.slider, self.slider_fs):
-            s.blockSignals(True)
-            s.setValue(int(t * 1000))
-            s.blockSignals(False)
+            if s.value() != ms:
+                s.blockSignals(True)
+                s.setValue(ms)
+                s.blockSignals(False)
         self._update_time_label()
         if self.duration > 0 and t >= self.duration:
             self.pause()
@@ -3012,8 +3100,11 @@ class CompareWindow(QMainWindow):
             m = int(s // 60)
             return "%02d:%06.3f" % (m, s - m * 60)
         txt = "%s / %s" % (fmt(self._clock_t), fmt(self.duration))
-        self.time_label.setText(txt)
-        self.time_label_fs.setText(txt)
+        if getattr(self, "_time_txt", None) != txt:
+            self._time_txt = txt
+            self.time_label.setText(txt)
+            if getattr(self, "time_label_fs", None) is not None:
+                self.time_label_fs.setText(txt)
 
     def apply_100(self):
         for p, m in self._active_panes():
