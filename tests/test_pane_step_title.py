@@ -25,7 +25,7 @@ QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
                   os.path.join(TMP, "settings"))
 
 
-def make_video(path, rgb, n=50, fps=25, size=(320, 180)):
+def make_video(path, rgb, n=150, fps=25, size=(320, 180)):
     ctn = av.open(path, "w")
     st = ctn.add_stream("h264", rate=fps)
     st.width, st.height = size
@@ -83,9 +83,10 @@ def main():
     print("1. 元数据编码/码率与标题文案 OK:", title)
 
     # ---- 2. 帮助与 README 说明 ----
-    for kw in ["单分屏", "编码格式", "文件平均码率", "只让<b>该分屏</b>", "复位", "Home", "⇔ AB"]:
+    for kw in ["单分屏", "编码格式", "文件平均码率", "只让<b>该分屏</b>", "复位", "Home", "⇔ AB",
+               "延续到播放阶段", "旋转箭头", "左右两半也各有一对步进按钮"]:
         assert kw in vc._HELP_HTML, "帮助缺关键词: " + kw
-    assert vc.APP_VERSION == "1.0.0.5", vc.APP_VERSION
+    assert vc.APP_VERSION == "1.0.0.6", vc.APP_VERSION
     print("2. 帮助说明与版本 OK")
 
     win = vc.CompareWindow()
@@ -277,9 +278,24 @@ def main():
     assert win.vs.fit is True, "再次双击应回到适配"
     print("11. 双击步进按钮连续步进 2 帧且不触发缩放/黑屏 OK")
 
-    # ---- 12. 复位按钮 / Home: 所有视频回到开头并暂停 ----
-    assert win.btn_reset.text() == '↺ 复位', win.btn_reset.text()
-    assert 'Home' in win.btn_reset.toolTip()
+    # ---- 12. 复位按钮(纯旋转箭头图标) / Home: 所有视频回到开头并暂停 ----
+    assert win.btn_reset.text() == '', repr(win.btn_reset.text())
+    assert not win.btn_reset.icon().isNull(), "复位按钮缺少旋转箭头图标"
+    assert win.btn_reset.iconSize().width() >= 16
+    assert win.btn_reset.maximumWidth() <= 40, win.btn_reset.maximumWidth()
+    assert 'Home' in win.btn_reset.toolTip() and '复位' in win.btn_reset.toolTip()
+    old_reset_key = win.btn_reset.icon().cacheKey()
+    win.theme_ctl.toggle()
+    assert win.btn_reset.icon().cacheKey() != old_reset_key, "主题切换后复位图标未刷新"
+    win.theme_ctl.toggle()
+    # 复位图标确实画出了箭头像素 (非空白图标)
+    pm_r = win.btn_reset.icon().pixmap(20, 20).toImage()
+    n_ink = 0
+    for yy in range(pm_r.height()):
+        for xx in range(pm_r.width()):
+            if pm_r.pixelColor(xx, yy).alpha() > 80:
+                n_ink += 1
+    assert n_ink > 30, "复位图标像素过少 (n=%d)" % n_ink
     win.seek_all(1.2)
     assert wait_seek(app, win), "复位前 seek 超时"
     assert pump(app, lambda: all(p.displayed_pts() and p.displayed_pts() >= 1.0
@@ -302,7 +318,7 @@ def main():
     assert pump(app, lambda: all(p.displayed_pts() is not None and p.displayed_pts() <= 0.05
                                  for p in win.panes), 3), \
         "Home 未复位到开头: %s" % [p.displayed_pts() for p in win.panes]
-    print("12. 复位按钮与 Home 键复位到 00:00 并暂停 OK")
+    print("12. 复位按钮(纯旋转箭头图标) 与 Home 键复位到 00:00 并暂停 OK")
 
     # ---- 13. AB 对比按钮精简文案与宽度 ----
     assert win.btn_split.text() == '⇔ AB', win.btn_split.text()
@@ -311,6 +327,158 @@ def main():
     w_split = win.btn_split.sizeHint().width()
     assert w_split <= 80, "AB 按钮仍然过宽: %d px" % w_split
     print("13. AB 按钮精简为「⇔ AB」, 建议宽度 %dpx OK" % w_split)
+
+    # ---- 14. AB 分割模式: A / B 两半各有帧退/帧进按钮, 点击只步进对应一路 ----
+    win.pause()
+    win._split_mode = True
+    win.rebuild_panes()
+    assert pump(app, lambda: win._barrier_pending is None and win._wipe_pane is not None
+                and all(p._disp is not None for p in win.panes), 15), "AB 模式加载超时"
+    wp = win._wipe_pane
+    pa, pb = win.panes
+    win.seek_all(1.0)
+    assert wait_seek(app, win), "AB 模式 seek 超时"
+    assert pump(app, lambda: pa.displayed_pts() >= 0.95 and pb.displayed_pts() >= 0.95, 3)
+    ra_prev, ra_next = wp.step_btn_rect(0, -1), wp.step_btn_rect(0, +1)
+    rb_prev, rb_next = wp.step_btn_rect(1, -1), wp.step_btn_rect(1, +1)
+    assert not ra_next.isEmpty() and not rb_next.isEmpty(), "AB 模式未显示单分屏步进按钮"
+    assert ra_next.right() < wp.width() / 2, (ra_next, wp.width())
+    assert rb_next.left() > wp.width() / 2, (rb_next, wp.width())
+    assert wp._step_btn_hit(QPointF(rb_next.center())) == (1, 1)
+    assert wp._step_btn_hit(QPointF(ra_prev.center())) == (0, -1)
+    wp._hover_title_tooltip(QPointF(rb_next.center()))
+    assert "前进" in wp.toolTip(), wp.toolTip()
+    wp._hover_title_tooltip(QPointF(ra_prev.center()))
+    assert "后退" in wp.toolTip(), wp.toolTip()
+    # 按钮已绘制 (图标亮色像素)
+    wimg = wp.grab().toImage()
+    ink = 0
+    for yy in range(rb_next.top(), rb_next.bottom() + 1):
+        for xx in range(rb_next.left(), rb_next.right() + 1):
+            cc = wimg.pixelColor(xx, yy)
+            if cc.red() > 170 and cc.green() > 170 and cc.blue() > 170:
+                ink += 1
+    assert ink > 5, "AB 模式步进按钮图标未绘制 (ink=%d)" % ink
+    pin = 1.0 / 25
+    a0, b0 = pa.displayed_pts(), pb.displayed_pts()
+    click(app, wp, QPointF(rb_next.center()))
+    assert wait_seek(app, win), "AB 模式 B 侧帧进超时"
+    assert pump(app, lambda: pb.displayed_pts() != b0, 2), "AB 模式 B 侧画面未前进"
+    assert abs((pb.displayed_pts() - b0) - pin) < 1e-3, (b0, pb.displayed_pts())
+    assert pa.displayed_pts() == a0, "AB 模式 B 侧步进影响到了 A 侧"
+    b1 = pb.displayed_pts()
+    click(app, wp, QPointF(ra_prev.center()))
+    assert wait_seek(app, win), "AB 模式 A 侧帧退超时"
+    assert pump(app, lambda: pa.displayed_pts() != a0, 2), "AB 模式 A 侧画面未后退"
+    assert abs((a0 - pa.displayed_pts()) - pin) < 1e-3, (a0, pa.displayed_pts())
+    assert pb.displayed_pts() == b1, "AB 模式 A 侧步进影响到了 B 侧"
+    # 双击 B 侧帧进按钮: 连进 2 帧, 不触发缩放/黑屏
+    wp.vs.set_fit()
+    fit0, zoom0 = win.vs.fit, win.vs.zoom
+    b2 = pb.displayed_pts()
+    pos = QPointF(rb_next.center())
+    app.sendEvent(wp, QMouseEvent(QEvent.MouseButtonPress, pos, Qt.LeftButton,
+                                  Qt.LeftButton, Qt.NoModifier))
+    app.sendEvent(wp, QMouseEvent(QEvent.MouseButtonRelease, pos, Qt.LeftButton,
+                                  Qt.NoButton, Qt.NoModifier))
+    app.sendEvent(wp, QMouseEvent(QEvent.MouseButtonDblClick, pos, Qt.LeftButton,
+                                  Qt.LeftButton, Qt.NoModifier))
+    app.sendEvent(wp, QMouseEvent(QEvent.MouseButtonRelease, pos, Qt.LeftButton,
+                                  Qt.NoButton, Qt.NoModifier))
+    assert wait_seek(app, win, 6), "AB 模式双击 B 帧进超时"
+    assert pump(app, lambda: pb.displayed_pts() >= b2 + 2 * pin - 1e-3, 3), \
+        "AB 模式双击未连进 2 帧: %s -> %s" % (b2, pb.displayed_pts())
+    assert win.vs.fit == fit0 and win.vs.zoom == zoom0, "AB 双击步进按钮误触发缩放"
+    # 播放中 AB 按钮隐藏
+    win.play()
+    app.processEvents()
+    assert wp.step_btn_rect(0, +1).isEmpty() and wp.step_btn_rect(1, +1).isEmpty(), \
+        "AB 模式播放中不应显示步进按钮"
+    win.pause()
+    app.processEvents()
+    assert not wp.step_btn_rect(1, +1).isEmpty(), "AB 模式暂停后应恢复步进按钮"
+    print("14. AB 分割模式 A/B 各自单分屏步进按钮 (点击/双击/悬停/显隐) OK")
+
+    # ---- 15. 单分屏步进偏移延续到播放 / 进度条; 复位清除 ----
+    win._split_mode = False
+    win.rebuild_panes()
+    assert pump(app, lambda: win._barrier_pending is None and win._wipe_pane is None
+                and len(win.panes) == 2, 15), "退出 AB 模式超时"
+    # 步骤 14 在 AB 里步进产生的偏移应保留(设计如此), 这里先复位清除再测播放延续
+    assert win._off(pa) != 0.0 or win._off(pb) != 0.0, "退出 AB 后步进偏移丢失"
+    win.btn_reset.click()
+    assert wait_seek(app, win), "进入步骤 15 前复位超时"
+    assert win._off(pa) == 0.0 and win._off(pb) == 0.0, "复位后偏移未清零"
+    win.seek_all(1.0)
+    assert wait_seek(app, win), "偏移测试 seek 超时"
+    assert pump(app, lambda: pa.displayed_pts() >= 0.95 and pb.displayed_pts() >= 0.95, 3)
+    b0 = pb.displayed_pts()
+    click(app, pb, QPointF(pb.step_btn_rect(+1).center()))
+    assert wait_seek(app, win), "偏移测试单屏帧进超时"
+    assert pump(app, lambda: pb.displayed_pts() >= b0 + pin - 1e-3, 2)
+    off_b = win._off(pb)
+    assert abs(off_b - pin) < 1e-3, off_b
+    assert win._off(pa) == 0.0
+    assert abs(win._clock_t - 1.0) < 1e-6, "单分屏步进不应移动全局时钟: %s" % win._clock_t
+    # 播放 0.8s: 两路同步推进, 但 B 始终保持约 1 帧偏移
+    win.play()
+    t0 = time.time()
+    while time.time() - t0 < 0.8:
+        app.processEvents()
+        time.sleep(0.01)
+    d_live = pb.displayed_pts() - pa.displayed_pts()
+    assert 0.5 * pin < d_live < 1.6 * pin, \
+        "播放中单分屏偏移丢失: A=%s B=%s diff=%.4f" % (
+            pa.displayed_pts(), pb.displayed_pts(), d_live)
+    win.pause()
+    t0 = time.time()
+    while time.time() - t0 < 0.25:
+        app.processEvents()
+        time.sleep(0.01)
+    d_play = pb.displayed_pts() - pa.displayed_pts()
+    assert 0.5 * pin < d_play < 1.6 * pin, \
+        "暂停后偏移未延续: diff=%.4f" % d_play
+    assert abs(win._off(pb) - off_b) < 1e-3
+    # 拖动进度条后偏移仍保持
+    win.seek_all(2.0)
+    assert wait_seek(app, win), "偏移测试 seek 2.0 超时"
+    assert pump(app, lambda: pa.displayed_pts() >= 1.95 and pb.displayed_pts() >= 2.03, 3)
+    d_seek = pb.displayed_pts() - pa.displayed_pts()
+    assert 0.5 * pin < d_seek < 1.6 * pin, "进度条跳转后偏移未保持: diff=%.4f" % d_seek
+    # 复位: 清除偏移, 全部回到 00:00
+    win.btn_reset.click()
+    assert wait_seek(app, win), "复位清除偏移超时"
+    assert win._off(pa) == 0.0 and win._off(pb) == 0.0, "复位后偏移未清零"
+    assert pump(app, lambda: all(p.displayed_pts() is not None and p.displayed_pts() <= 0.05
+                                 for p in win.panes), 3)
+    print("15. 单分屏步进偏移延续到播放/进度条 (diff≈1帧), 复位清除 OK")
+
+    # ---- 16. 反向: 单分屏后退偏移在播放中同样延续 ----
+    win.seek_all(1.0)
+    assert wait_seek(app, win)
+    assert pump(app, lambda: pa.displayed_pts() >= 0.95 and pb.displayed_pts() >= 0.95, 3)
+    a0 = pa.displayed_pts()
+    click(app, pa, QPointF(pa.step_btn_rect(-1).center()))
+    assert wait_seek(app, win), "单屏帧退超时"
+    assert pump(app, lambda: pa.displayed_pts() <= a0 - pin + 1e-3, 2)
+    off_a = win._off(pa)
+    # 帧退目标为 base - 0.5/fps - 1e-6 (半帧回退必落在前一帧), 故偏移约 -0.5 帧
+    # (配合 display_at 半帧容差, 显示帧恰好比另一路晚 1 帧); 不能再回到 0
+    assert -pin - 1e-3 < off_a < -0.25 * pin, off_a
+    win.play()
+    t0 = time.time()
+    while time.time() - t0 < 0.7:
+        app.processEvents()
+        time.sleep(0.01)
+    d_live = pb.displayed_pts() - pa.displayed_pts()
+    assert 0.5 * pin < d_live < 1.6 * pin, \
+        "帧退偏移在播放中丢失: diff=%.4f" % d_live
+    win.pause()
+    app.processEvents()
+    win.btn_reset.click()
+    assert wait_seek(app, win)
+    assert win._off(pa) == 0.0 and win._off(pb) == 0.0
+    print("16. 单分屏帧退偏移同样延续到播放 OK")
 
     win.close()
     app.processEvents()

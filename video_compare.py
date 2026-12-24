@@ -44,7 +44,7 @@ if _THEME_PARENT not in sys.path:
 from ui_theme import ThemeController, build_qss, load_theme, transport_icon, get_colors
 
 APP_NAME = "视频对比工具"
-APP_VERSION = "1.0.0.5"     # 重大更新后由用户指定升级
+APP_VERSION = "1.0.0.6"     # 重大更新后由用户指定升级
 MAX_PANES = 9
 LOW_MEM_THRESHOLD_MB = 500   # 系统可用内存低于此值时新分屏暂不自动加载(等用户强行加载)
 FRAME_CACHE = 3          # 每路帧缓存上限(播放时解码线程领先上限)
@@ -412,12 +412,12 @@ _HELP_HTML = _HELP_STYLE + '''
 <li><b>添加视频</b>：点「打开视频」按钮，或直接把视频文件 / 文件夹拖进窗口（记住上次打开的目录）。</li>
 <li><b>切换分屏</b>：勾选左侧列表实时切换分屏，最多 9 路（3×3）；添加后自动勾选前两个直接进入对比。</li>
 <li><b>同步播放</b>：所有分屏帧级时间戳对齐，解码慢时自动等最慢一路，同步优先于实时。</li>
-<li><b>帧进 / 帧退</b>：← / → 快捷键或工具栏 ⟲⟳ 按钮，所有分屏等全部解码到齐后一次性同帧切换（单击分屏画面不再步进，避免误触）。<b>单分屏步进</b>：暂停时每个分屏右上角还有「⏮ / ⏭」两个小按钮，只让<b>该分屏</b>前进 / 后退一帧，其余分屏画面保持不动 —— 用于多路视频帧时间不完全对齐时手动逐帧对齐（播放中按钮自动隐藏；连续点击 / 双击按钮会连续步进，不会触发画面缩放）。</li>
+<li><b>帧进 / 帧退</b>：← / → 快捷键或工具栏 ⟲⟳ 按钮，所有分屏等全部解码到齐后一次性同帧切换（单击分屏画面不再步进，避免误触）。<b>单分屏步进</b>：暂停时每个分屏右上角还有「⏮ / ⏭」两个小按钮，只让<b>该分屏</b>前进 / 后退一帧，其余分屏画面保持不动 —— 用于多路视频帧时间不完全对齐时手动逐帧对齐（播放中按钮自动隐藏；连续点击 / 双击按钮会连续步进，不会触发画面缩放）。单分屏步进产生的偏移会<b>延续到播放阶段</b>：该分屏以自己的偏移时间戳与其他分屏同步播放（不再被拉回同一时间戳），暂停、拖动进度条后也保持，复位或重新勾选视频后清除；AB 分割模式下左右两半也各有一对步进按钮。</li>
 <li><b>进度条</b>：拖动 / 点击后所有分屏跳到同一时间点；鼠标悬浮显示该位置的时间点，并提示当前可用的入/出点操作。</li>
 <li><b>片段循环对比</b>：进度条上<b>右键</b>设<b>入点</b>（橙线），再移位置<b>右键</b>设<b>出点</b>（蓝线），播放自动在两点间循环，便于反复对比某一段；已设满时再次右键=清除并重设。左键按住竖线可拖动微调位置；鼠标悬浮到竖线上，顶部出现 ✕ 操作条，点击可单独删除入点 / 出点或全部删除。全屏进度条同样支持。</li>
 <li><b>全屏控制条</b>：全屏模式下鼠标移到屏幕底部浮现播放 / 暂停与进度条，支持拖动 seek，移开后自动隐藏。</li>
-<li><b>复位</b>：工具栏「↺ 复位」按钮（或 Home 键）让所有视频立即回到开头 00:00 并暂停。</li>
-<li><b>AB 对比 (单屏)</b>：工具栏「⇔ AB」按钮（恰好勾选 2 个视频时才会显示），两个视频合为一屏，拖中间分割线左右比较不同区域，滚轮 / 拖拽 / 双击同分屏。</li>
+<li><b>复位</b>：工具栏旋转箭头按钮（或 Home 键）让所有视频立即回到开头 00:00 并暂停，同时清除单分屏帧偏移。</li>
+<li><b>AB 对比 (单屏)</b>：工具栏「⇔ AB」按钮（恰好勾选 2 个视频时才会显示），两个视频合为一屏，拖中间分割线左右比较不同区域，滚轮 / 拖拽 / 双击同分屏；暂停时 A / B 两半右上角各自也有一对帧退 / 帧进按钮，可单独对齐其中一路（同样会延续到播放）。</li>
 <li><b>自动旋转</b>：带旋转元数据的视频（手机竖拍 / Rokid 眼镜等）自动转正显示，画面方向正常。</li>
 <li><b>缩放平移</b>：滚轮以鼠标为中心缩放，拖拽平移，所有分屏显示同一区域；双击在 适配 / 100% 间切换。</li>
 <li><b>跨屏准星</b>：鼠标所在分屏的内容位置，在其他分屏的相同内容点显示橙色定位准星（圆圈+十字），方便对齐比较。</li>
@@ -1309,6 +1309,7 @@ class VideoPane(QWidget):
         self._hw_backend = None          # 本路解码后端 ('cuda'/None=软解, 解码线程上报)
         self._load_t0 = None             # 本轮加载开始时刻(看门狗/解码中提示用)
         self._load_retries = 0           # 看门狗对本路已自动重试的次数(上限 3)
+        self._sync_offset = 0.0          # 相对全局时钟的时间偏移(秒, 单分屏步进累计; 播放延续)
         self._press_pos = None
         self._press_button = None
         self._moved = False
@@ -1380,6 +1381,7 @@ class VideoPane(QWidget):
         self._pm = None
         self._pm_pts = None
         self._step_hover = 0
+        self._sync_offset = 0.0            # 新视频源/重载: 偏移归零
         self._load_t0 = time.monotonic()   # 看门狗: 无画面超时检测起点
         self.update()
 
@@ -1398,6 +1400,7 @@ class VideoPane(QWidget):
         self._deferred_meta = None
         self._lowmem_msg = ""
         self._step_hover = 0
+        self._sync_offset = 0.0
         self._load_btn.setVisible(False)
         self.update()
 
@@ -1951,12 +1954,23 @@ class WipePane(QWidget):
 
     hoverMoved = Signal(object)   # 鼠标所在虚拟坐标 (QPointF) 或 None (离开)
 
+    # AB 分割模式下 A / B 两半右上角各有一对单分屏帧退/帧进按钮(尺寸同分屏)
+    STEP_BTN_W = VideoPane.STEP_BTN_W
+    STEP_BTN_H = VideoPane.STEP_BTN_H
+    STEP_BTN_GAP = VideoPane.STEP_BTN_GAP
+    STEP_BTN_MARGIN = VideoPane.STEP_BTN_MARGIN
+
     def __init__(self, pane_a, pane_b, view_state, step_cb, parent=None):
         super().__init__(parent)
         self.pa = pane_a
         self.pb = pane_b
         self.vs = view_state
         self._step_cb = step_cb
+        self._step_hover = None          # 命中的步进按钮 (side, direction) 或 None
+        self._step_icons = {
+            -1: transport_icon('prev', '#e8ecf2').pixmap(20, 20),
+            1: transport_icon('next', '#e8ecf2').pixmap(20, 20),
+        }
         self._hover_ref = None           # 其他分屏广播来的准星位置 (虚拟坐标)
         self.vs.watchers.append(self)
         self._frac = 0.5                 # 分割线位置(0~1, 相对宽度)
@@ -1987,6 +2001,125 @@ class WipePane(QWidget):
 
     def _near_divider(self, pos):
         return abs(pos.x() - self._divider_x()) <= 12
+
+    # ---- A/B 各自右上角的单分屏帧退 / 帧进按钮 (仅暂停态显示) ----
+    def _side_pane(self, side):
+        return self.pa if side == 0 else self.pb
+
+    def _step_btn_rects_side(self, side):
+        """返回该半屏 (0=A 左半, 1=B 右半) 的 (帧退, 帧进) 按钮矩形。
+
+        播放中 / 该路无画面 / 半屏过窄时返回 None。
+        """
+        if getattr(self.window(), "playing", False):
+            return None
+        if self._side_pane(side)._disp is None:
+            return None
+        if self.height() < 48:
+            return None
+        W = self.width()
+        dx = self._divider_x()
+        if side == 0:
+            avail_w = dx
+            x2 = dx - self.STEP_BTN_MARGIN - self.STEP_BTN_W
+        else:
+            avail_w = W - dx
+            x2 = W - self.STEP_BTN_MARGIN - self.STEP_BTN_W
+        x1 = x2 - self.STEP_BTN_GAP - self.STEP_BTN_W
+        if avail_w < 96 or x1 < 4:
+            return None
+        y = 2
+        return (QRect(int(x1), y, self.STEP_BTN_W, self.STEP_BTN_H),
+                QRect(int(x2), y, self.STEP_BTN_W, self.STEP_BTN_H))
+
+    def step_btn_rect(self, side, direction):
+        """供测试/外部: 某半屏 (0=A, 1=B) 的帧退(-1)/帧进(+1)按钮矩形。"""
+        rects = self._step_btn_rects_side(side)
+        if not rects:
+            return QRect()
+        return rects[0] if direction < 0 else rects[1]
+
+    def _step_btn_hit(self, pos):
+        """返回命中的 (side, direction) 或 None。"""
+        if getattr(self.window(), "playing", False):
+            return None
+        p = pos.toPoint() if hasattr(pos, "toPoint") else pos
+        for side in (0, 1):
+            rects = self._step_btn_rects_side(side)
+            if not rects:
+                continue
+            if rects[0].contains(p):
+                return (side, -1)
+            if rects[1].contains(p):
+                return (side, 1)
+        return None
+
+    def _hover_step_of(self, pos):
+        hit = self._step_btn_hit(pos) if self._disp_ready() else None
+        if hit != self._step_hover:
+            self._step_hover = hit
+            self.update()
+        return hit
+
+    def _disp_ready(self):
+        return self.pa._disp is not None or self.pb._disp is not None
+
+    # ---- 标题条布局 (给步进按钮让位, 过长文件名省略) ----
+    def _title_entries(self):
+        """返回 [(side, pt, txt, bar_x, bar_w, text_x)] (与 paint/tooltip 共用)。"""
+        W = float(self.width())
+        dx = self._divider_x()
+        f = QFont(); f.setPointSize(10)
+        fm = QFontMetrics(f)
+        out = []
+        for side, pt in ((0, self.pa), (1, self.pb)):
+            meta = pt.meta
+            name = meta["name"] if meta else ""
+            info = meta_title_info(meta)
+            hw_label = (HW_LABEL.get(pt._hw_backend,
+                                     str(pt._hw_backend).upper())
+                        if pt._hw_backend else 'CPU')
+            hw_txt = "  ·  %s" % hw_label
+            rects = self._step_btn_rects_side(side)
+            if side == 0:
+                limit = (rects[0].left() - 6) if rects else (dx - 6)
+                avail = limit - 6.0
+            else:
+                limit = (rects[0].left() - 6) if rects else (W - 6)
+                # 右半标题不得越过分割线侵占左半 (否则长文件名会盖住 A 标题)
+                avail = limit - (dx + 6.0) - 6.0
+            max_w = max(0.0, avail)
+            tail = "  %s%s" % (info, hw_txt)
+            name_avail = max_w - 12.0 - fm.horizontalAdvance(tail)
+            if name_avail > 36 and fm.horizontalAdvance(name) > name_avail:
+                name = fm.elidedText(name, Qt.ElideMiddle, int(name_avail))
+            txt = "%s%s" % (name, tail)
+            tw = min(fm.horizontalAdvance(txt) + 12, int(max_w + 6))
+            tw = max(tw, 0)
+            bar_x = 0 if side == 0 else int(max(dx + 6.0, limit - tw))
+            if side == 1:
+                tw = min(tw, int(limit - bar_x))
+            out.append((side, pt, txt, bar_x, tw, bar_x + 6))
+        return out
+
+    def _draw_step_buttons(self, p):
+        """暂停态: A / B 两半右上角的单分屏帧退 / 帧进按钮。"""
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing, True)
+        for side in (0, 1):
+            rects = self._step_btn_rects_side(side)
+            if not rects:
+                continue
+            for direction, rect in zip((-1, 1), rects):
+                hovered = (self._step_hover == (side, direction))
+                p.setPen(QPen(QColor(255, 255, 255, 140 if hovered else 70), 1))
+                p.setBrush(QColor(52, 108, 190, 235) if hovered
+                           else QColor(0, 0, 0, 165))
+                p.drawRoundedRect(QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5), 4, 4)
+                ic = self._step_icons.get(direction)
+                if ic is not None:
+                    p.drawPixmap(QRect(rect.x() + 5, rect.y() + 2, 16, 16), ic)
+        p.restore()
 
     # ---- 绘制 ----
     def paintEvent(self, ev):
@@ -2025,26 +2158,14 @@ class WipePane(QWidget):
         p.drawLine(QPointF(dx - 3.5, hy - 5), QPointF(dx - 3.5, hy + 5))
         p.drawLine(QPointF(dx + 3.5, hy - 5), QPointF(dx + 3.5, hy + 5))
         p.setRenderHint(QPainter.Antialiasing, False)
-        # 标题: 左 A / 右 B(半透明黑条, 与分屏标题一致)
-        fm = QFontMetrics(f)
-        for pt, align_left in ((self.pa, True), (self.pb, False)):
-            meta = pt.meta
-            name = meta["name"] if meta else ""
-            info = meta_title_info(meta)
-            hw_label = (HW_LABEL.get(pt._hw_backend,
-                                     str(pt._hw_backend).upper())
-                        if pt._hw_backend else 'CPU')
-            hw_txt = "  ·  %s" % hw_label
-            txt = "%s  %s%s" % (name, info, hw_txt)
-            tw = fm.horizontalAdvance(txt) + 12
-            if align_left:
-                p.fillRect(0, 0, int(tw), 22, QColor(0, 0, 0, 150))
-                p.setPen(QColor(240, 240, 240))
-                p.drawText(QPointF(6, 15), txt)
-            else:
-                p.fillRect(int(W - tw), 0, int(tw), 22, QColor(0, 0, 0, 150))
-                p.setPen(QColor(240, 240, 240))
-                p.drawText(QPointF(W - tw + 6, 15), txt)
+        # 标题: 左 A / 右 B(半透明黑条, 与分屏标题一致); 暂停时给各自右上角
+        # 的单分屏步进按钮让位, 标题过长时省略中间文件名
+        for _side, _pt, txt, bar_x, tw, text_x in self._title_entries():
+            if tw <= 0:
+                continue
+            p.fillRect(bar_x, 0, tw, 22, QColor(0, 0, 0, 150))
+            p.setPen(QColor(240, 240, 240))
+            p.drawText(QPointF(text_x, 15), txt)
         # 缩放徽章: 左下 A 路 / 右下 B 路(相对各自原生像素的缩放比例, 同分屏)
         for pt, align_left in ((self.pa, True), (self.pb, False)):
             if pt._disp is None:
@@ -2089,6 +2210,7 @@ class WipePane(QWidget):
                 p.drawText(int(fx) + 6, 39, ftxt)
         self._draw_prap_overlay(p)
         self._draw_hover_marker(p)
+        self._draw_step_buttons(p)
 
     def _draw_prap_overlay(self, p):
         """AB 分割模式主观打分: A 左下 / B 右下, 各在自身缩放徽章上方一行。"""
@@ -2125,6 +2247,14 @@ class WipePane(QWidget):
     def mousePressEvent(self, ev):
         self._moved = False
         if ev.button() == Qt.LeftButton:
+            hit = self._step_btn_hit(ev.position())
+            if hit is not None:
+                # A / B 半屏的单分屏帧步进按钮: 消费点击, 不触发拖拽/分割线
+                side, direction = hit
+                self._drag = None
+                self._pan_from = None
+                self._step_cb(direction, self._side_pane(side))
+                return
             if self._near_divider(ev.position()):
                 self._drag = "divider"
             else:
@@ -2156,25 +2286,28 @@ class WipePane(QWidget):
                 self.vs.cy = pcy - dy_ / zoom
                 self.vs.notify()
             return
-        # 悬停: 分割线附近变左右分割光标
-        self.setCursor(Qt.SplitHCursor if self._near_divider(ev.position())
-                       else Qt.ArrowCursor)
+        # 悬停: 步进按钮高亮 / 指针, 分割线附近变左右分割光标
+        hit = self._hover_step_of(ev.position())
+        if hit is not None:
+            self.setCursor(Qt.PointingHandCursor)
+        else:
+            self.setCursor(Qt.SplitHCursor if self._near_divider(ev.position())
+                           else Qt.ArrowCursor)
         self._hover_title_tooltip(ev.position())
 
     def _hover_title_tooltip(self, pos):
-        """悬浮在 A(左上)/B(右上)标题条上时, 浮窗显示对应视频绝对路径。"""
-        f = QFont(); f.setPointSize(10)
-        fm = QFontMetrics(f)
-        W = self.width()
+        """悬浮在步进按钮 / A(左上) / B(右上)标题条上时显示对应提示。"""
         tip = ""
-        if pos.y() <= 22:
-            # 左半区匹配 A 标题、右半区匹配 B 标题, 避免长文件名横跨中线时误判
-            pt = self.pa if pos.x() < W / 2.0 else self.pb
-            if pt.meta is not None:
-                info = meta_title_info(pt.meta)
-                tw = fm.horizontalAdvance("%s  %s" % (pt.meta["name"], info)) + 12
-                if pos.x() <= tw or pos.x() >= W - tw:
+        hit = self._step_btn_hit(pos)
+        if hit is not None:
+            side, direction = hit
+            tip = '%s分屏%s一帧' % ('左侧 A ' if side == 0 else '右侧 B ',
+                                   '后退' if direction < 0 else '前进')
+        elif pos.y() <= 22:
+            for _side, pt, _txt, bar_x, tw, _tx in self._title_entries():
+                if bar_x <= pos.x() <= bar_x + tw and pt.meta is not None:
                     tip = pt.meta["path"]
+                    break
         if self.toolTip() != tip:
             self.setToolTip(tip)
             if not tip:
@@ -2186,17 +2319,32 @@ class WipePane(QWidget):
         self._pan_from = None
 
     def mouseDoubleClickEvent(self, ev):
+        # 快速连点步进按钮: Qt 把第二次按下合成为双击, 这里要继续按步进处理,
+        # 不能掉进下方的画面双击缩放(会把两半一起切到 100% / 黑边)
+        if ev.button() == Qt.LeftButton:
+            hit = self._step_btn_hit(ev.position())
+            if hit is not None:
+                side, direction = hit
+                self._drag = None
+                self._pan_from = None
+                self._step_cb(direction, self._side_pane(side))
+                return
         if self.vs.fit:
             _, _, _, _, zoom, cx, cy = self._rect()
             mx, my = ev.position().x(), ev.position().y()
             ix = cx + (mx - self.width() / 2.0) / zoom
             iy = cy + (my - self.height() / 2.0) / zoom
+            ix = clamp(ix, 0.0, self.vs.base_w)
+            iy = clamp(iy, 0.0, self.vs.base_h)
             self.vs.set_100(self.vs.base_w, self.vs.base_h, anchor=(ix, iy))
         else:
             self.vs.set_fit()
 
     def leaveEvent(self, ev):
         self.setCursor(Qt.ArrowCursor)
+        if self._step_hover is not None:
+            self._step_hover = None
+            self.update()
         if self.toolTip():
             self.setToolTip("")
             QToolTip.hideText()
@@ -2697,10 +2845,16 @@ class CompareWindow(QMainWindow):
         b_next.clicked.connect(lambda: self.step(+1))
         tool.addWidget(b_next)
         self._btn_prev, self._btn_next = b_prev, b_next
-        self.btn_reset = QPushButton('↺ 复位')
+        # 复位按钮: 纯旋转箭头图标 (不带文字, 宽度与帧进/帧退按钮一致)
+        self._ic_reset = transport_icon('reset', c['text_2'])
+        self.btn_reset = QPushButton()
         self.btn_reset.setObjectName('btnReset')
+        self.btn_reset.setIcon(self._ic_reset)
+        self.btn_reset.setIconSize(QSize(18, 18))
+        self.btn_reset.setFixedWidth(34)
         self.btn_reset.setCursor(Qt.PointingHandCursor)
-        self.btn_reset.setToolTip('复位到开头: 所有视频回到 00:00 并暂停 (Home 键)')
+        self.btn_reset.setToolTip(
+            '复位到开头: 所有视频回到 00:00 并暂停, 清除单分屏帧偏移 (Home 键)')
         self.btn_reset.clicked.connect(self.reset_all)
         tool.addWidget(self.btn_reset)
         self.slider = SeekSlider(Qt.Horizontal)
@@ -3305,8 +3459,9 @@ class CompareWindow(QMainWindow):
                     p._play_t0 = None
                     if p in new_active:
                         p._status = "ready"
-                        p._play_t0 = self._clock_t
-                        p.source.request_play(self._clock_t)
+                        tj = self._eff_time(p)
+                        p._play_t0 = tj
+                        p.source.request_play(tj)
                 if not self._tick.isActive():
                     self._tick.start()
             else:
@@ -3321,12 +3476,8 @@ class CompareWindow(QMainWindow):
                     if new_active or mid_seek:
                         targets = {}
                         for p in new_active + mid_seek:
-                            m = self.metas[p.idx]
-                            tt = self._clock_t
-                            if m and m["duration"]:
-                                tt = min(tt, max(m["duration"] - 1e-3, 0.0))
-                            targets[p.idx] = tt
-                        self._seek_to(targets)
+                            targets[p.idx] = self._eff_time(p)
+                        self._seek_to(targets, clock=self._clock_t)
         else:
             self.metas = []
         self._update_time_label()
@@ -3500,6 +3651,26 @@ class CompareWindow(QMainWindow):
                 return m["fps"]
         return 30.0
 
+    # ---------------- 单分屏时间偏移 (帧进/帧退效果延续到播放) ----------------
+    def _off(self, pane):
+        """该分屏相对全局时钟的时间偏移(秒): 单分屏帧进/帧退累计, 播放时延续。"""
+        return float(getattr(pane, "_sync_offset", 0.0) or 0.0)
+
+    def _eff_time(self, pane, t=None):
+        """分屏实际时间戳 = 全局时钟 + 该路偏移 (钳在 [0, 该路时长])。"""
+        t = self._clock_t if t is None else t
+        tt = t + self._off(pane)
+        if tt < 0.0:
+            tt = 0.0
+        m = self.metas[pane.idx] if 0 <= pane.idx < len(self.metas) else None
+        if m and m.get("duration"):
+            tt = min(tt, max(m["duration"] - 1e-3, 0.0))
+        return tt
+
+    def _clear_offsets(self):
+        for p in self.panes:
+            p._sync_offset = 0.0
+
     def _pane_for_signal(self, idx):
         """按信号来源对象定位分屏。
 
@@ -3599,8 +3770,9 @@ class CompareWindow(QMainWindow):
             if self.playing:
                 for p, m in self._active_panes():
                     if p._disp is None and p.source is not None:
-                        p._play_t0 = self._clock_t
-                        p.source.request_play(self._clock_t)
+                        tj = self._eff_time(p)
+                        p._play_t0 = tj
+                        p.source.request_play(tj)
             else:
                 self.seek_all(self._clock_t)
 
@@ -3641,7 +3813,7 @@ class CompareWindow(QMainWindow):
             # 若让其他暂停分屏也 display_at(时钟) 会消费它们的预解码缓存而"跟着跳帧"
             if scope is not None and p.idx not in scope:
                 continue
-            if p.display_at(self._clock_t):
+            if p.display_at(self._eff_time(p)):
                 changed.append(p)
         if changed:
             self._repaint_changed(changed)
@@ -3679,6 +3851,8 @@ class CompareWindow(QMainWindow):
         fg = get_colors()['text_2']
         self._btn_prev.setIcon(transport_icon('prev', fg))
         self._btn_next.setIcon(transport_icon('next', fg))
+        self._ic_reset = transport_icon('reset', fg)
+        self.btn_reset.setIcon(self._ic_reset)
         self._ic_score_off = prap_score_icon(fg)
         self._sync_score_icon()
 
@@ -3718,11 +3892,12 @@ class CompareWindow(QMainWindow):
             # 暂停后续播: 解码线程停在暂停现场, 不清缓存不 seek, 直接接着解
             # 是否可续播由解码源自身现场决定(_can_resume + 停在 idle);
             # 勾选新增分屏等只对局部 seek 时, 原有暂停分屏的现场仍可续播
-            if not jumped and p.source.request_resume(self._clock_t):
+            tj = self._eff_time(p)       # 该路时间戳 = 全局时钟 + 单屏步进偏移
+            if not jumped and p.source.request_resume(tj):
                 p._play_t0 = None        # 续播缓存里全是后续帧, 无需追帧过滤
             else:
-                p._play_t0 = self._clock_t   # 追帧过滤: 起步前旧帧不显示
-                p.source.request_play(self._clock_t)
+                p._play_t0 = tj          # 追帧过滤: 起步前旧帧不显示
+                p.source.request_play(tj)
                 fresh.append(p.idx)
         self._resume_ok = False
         self._tick.start()
@@ -3972,7 +4147,7 @@ class CompareWindow(QMainWindow):
         changed = []
         for p, m in self._active_panes():
             p._play_t0 = None            # 首帧到位, 放行后续帧
-            if p.display_at(self._clock_t):
+            if p.display_at(self._eff_time(p)):
                 changed.append(p)
         if changed:
             self._repaint_changed(changed)
@@ -4004,16 +4179,19 @@ class CompareWindow(QMainWindow):
         fresh = []
         for p, m in self._active_panes():
             p._status = "ready"
-            p._play_t0 = self._clock_t
-            p.source.request_play(self._clock_t)
+            tj = self._eff_time(p)
+            p._play_t0 = tj
+            p.source.request_play(tj)
             fresh.append(p.idx)
         if fresh:
             self._begin_start_barrier(fresh)
 
     def reset_all(self):
-        """复位: 所有视频回到开头 00:00 并暂停 (工具栏「↺ 复位」/ Home)。"""
+        """复位: 所有视频回到开头 00:00 并暂停, 清除单分屏帧偏移 (工具栏按钮 / Home)。"""
         if not self._active_panes():
             return
+        self.pause()
+        self._clear_offsets()
         self.seek_all(0.0)
         self.statusBar().showMessage('已复位到开头', 2000)
 
@@ -4028,13 +4206,10 @@ class CompareWindow(QMainWindow):
         actives = self._active_panes()
         targets = {}
         for p, m in actives:
-            tt = t
-            if m["duration"]:
-                tt = min(tt, max(m["duration"] - 1e-3, 0.0))
-            targets[p.idx] = tt
-        self._seek_to(targets)
+            targets[p.idx] = self._eff_time(p, t)   # 各路保留自己的时间偏移
+        self._seek_to(targets, clock=t)
 
-    def _seek_to(self, targets):
+    def _seek_to(self, targets, clock=None):
         """按各路目标时间 seek + 帧栅栏(全部到齐才统一渲染)。
 
         targets: {pane_idx: 该路 seek 目标时间}。统一 seek(拖进度条)
@@ -4044,7 +4219,10 @@ class CompareWindow(QMainWindow):
         actives = [p for p, m in self._active_panes() if p.idx in targets]
         if not actives:
             return
-        self._clock_t = max(targets[p.idx] for p in actives)
+        if clock is None:
+            # 未显式给全局时钟时按各路目标反推(扣除各自偏移)
+            clock = max(targets[p.idx] - self._off(p) for p in actives)
+        self._clock_t = clock
         self._drop_prap_jobs()          # 作废在途打分任务(旧帧), 渲染后重算新帧
         self._seek_gen += 1
         gen = self._seek_gen
@@ -4095,9 +4273,10 @@ class CompareWindow(QMainWindow):
             fps = max(m["fps"], 1.0)
             disp = p.displayed_pts()
             if self._barrier_pending is not None and p.idx in self._barrier_pending:
-                base = self._step_targets.get(p.idx, disp if disp is not None else self._clock_t)
+                base = self._step_targets.get(
+                    p.idx, disp if disp is not None else self._eff_time(p))
             else:
-                base = disp if disp is not None else self._clock_t
+                base = disp if disp is not None else self._eff_time(p)
             if direction > 0:
                 # 越过下一帧网格点(下一帧 pts 最小可偏 -半帧, 故加整帧间隔)
                 tt = base + 1.0 / fps + 1e-4
@@ -4107,7 +4286,22 @@ class CompareWindow(QMainWindow):
             if m["duration"]:
                 tt = clamp(tt, 0.0, max(m["duration"] - 1e-3, 0.0))
             targets[p.idx] = tt
-        self._seek_to(targets)
+        if pane is not None:
+            # 单分屏步进: 全局时钟(其他分屏)不动, 只把该路时间戳相对时钟偏移
+            # 一帧; 偏移保存在该分屏上, 后续播放/暂停/拖动进度条都延续该偏移
+            np_, nm_ = actives[0]
+            np_._sync_offset = targets[np_.idx] - self._clock_t
+            self._seek_to(targets, clock=self._clock_t)
+            self.statusBar().showMessage(
+                '分屏 %d 已相对全局时间轴偏移 %+.1f 帧 (播放时保持, 复位清除)'
+                % (np_.idx + 1, np_._sync_offset * max(nm_["fps"], 1.0)), 2500)
+            return
+        # 全局步进: 每路按自身帧网格前进/后退一帧; 更新全局时钟并重算各路
+        # 偏移, 保证 时钟+偏移 恰好等于本次请求的目标时间戳
+        new_clock = max(targets[p.idx] - self._off(p) for p, _m in actives)
+        for p, _m in actives:
+            p._sync_offset = targets[p.idx] - new_clock
+        self._seek_to(targets, clock=new_clock)
 
     def _on_tick(self):
         if self._start_barrier is not None:
@@ -4131,6 +4325,8 @@ class CompareWindow(QMainWindow):
             dp = p.source.decoded_pts()
             if dp is None:
                 dp = self._clock_t
+            else:
+                dp = dp - self._off(p)   # 换算回全局时钟域(扣除该路偏移)
             slowest = dp if slowest is None else min(slowest, dp)
         t = self._clock_t + dt
         if slowest is not None:
@@ -4146,10 +4342,12 @@ class CompareWindow(QMainWindow):
             return
         changed = []
         for p, m in self._active_panes():
-            if p.display_at(t):
+            # 每路时间戳 = 全局时钟 + 该路单分屏步进偏移, 播放时保持对齐偏差
+            ti = self._eff_time(p, t)
+            if p.display_at(ti):
                 changed.append(p)
-            if p.needs_frame(t) and p.source.mode == "idle" and p._status != "eof":
-                p.source.request_seek(t)
+            if p.needs_frame(ti) and p.source.mode == "idle" and p._status != "eof":
+                p.source.request_seek(ti)
         if changed:
             # 播放真正起来了: 收起启动等待浮窗
             if self._play_pending:

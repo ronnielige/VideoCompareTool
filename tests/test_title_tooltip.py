@@ -60,8 +60,13 @@ assert wp is not None
 wp._hover_title_tooltip(QPointF(30, 12))
 tip_a = wp.toolTip()
 assert tip_a == VIDS[0], "A 标题悬浮应显示 A 路路径, 实际: %s" % tip_a
-# B 标题在右上
-wp._hover_title_tooltip(QPointF(wp.width() - 30, 12))
+# B 标题在右上 (右上角要给单分屏步进按钮让位; 取 B 标题条中心, 避免窗口
+# 较小时固定像素偏移落到 A 标题上)
+_entries = {e[0]: e for e in wp._title_entries()}
+_a_x1 = _entries[0][3] + _entries[0][4]
+_b_x0, _b_x1 = _entries[1][3], _entries[1][3] + _entries[1][4]
+assert _b_x0 >= _a_x1, "A/B 标题条重叠: A=[0,%d] B=[%d,%d]" % (_a_x1, _b_x0, _b_x1)
+wp._hover_title_tooltip(QPointF((_b_x0 + _b_x1) / 2.0, 12))
 tip_b = wp.toolTip()
 assert tip_b == VIDS[1], "B 标题悬浮应显示 B 路路径, 实际: %s" % tip_b
 # 中间画面区清空
