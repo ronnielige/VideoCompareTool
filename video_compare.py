@@ -44,7 +44,7 @@ if _THEME_PARENT not in sys.path:
 from ui_theme import ThemeController, build_qss, load_theme, transport_icon, get_colors
 
 APP_NAME = "视频对比工具"
-APP_VERSION = "1.0.0.8"     # 重大更新后由用户指定升级
+APP_VERSION = "1.0.0.9"     # 重大更新后由用户指定升级
 MAX_PANES = 9
 LOW_MEM_THRESHOLD_MB = 500   # 系统可用内存低于此值时新分屏暂不自动加载(等用户强行加载)
 FRAME_CACHE = 3          # 每路帧缓存上限(播放时解码线程领先上限)
@@ -170,10 +170,11 @@ def system_free_mem_mb():
 # ------------------------------------------------------------ 主观打分 (PRAP 模型)
 # Topaz prap-3 auto-params 网络 (prap-v3-fp32.onnx), 与图片对比工具同模型/同口径:
 #   输入 auto6params/input:0, NHWC [1,H,W,6] (两帧 RGB 拼接; 满帧同帧重复两遍)
-#   输出 [1,6]: preBlur(-1..1), noise/details/halo/blur/compression(0..1)
+#   输出 [1,6]: 第 1 项不显示, 其余五项为 噪声/细节/光晕/模糊/压缩 (0..1)
 # 视频工具只在暂停状态调用 (播放中多路解码 + 推理同时跑会严重争抢 CPU)。
-PRAP_DIMS = ['preBlur', 'noise', 'details', 'halo', 'blur', 'compression']
-PRAP_SHORT = {'compression': 'comp'}
+PRAP_DIMS = ['noise', 'details', 'halo', 'blur', 'compression']
+PRAP_LABELS = {'noise': '噪声', 'details': '细节', 'halo': '光晕',
+               'blur': '模糊', 'compression': '压缩'}
 PRAP_INPUT_NAME = 'auto6params/input:0'
 PRAP_ONNX_NAME = 'prap-v3-fp32.onnx'
 PRAP_4K_W = 3840        # ≤4K 整帧一次推理; 更大按 4K 分块逐块推理取平均
@@ -203,12 +204,11 @@ def prap_model_path():
 def prap_check_error():
     """开启打分前的快速自检: 返回错误说明; None 表示可以尝试打分。"""
     if prap_model_path() is None:
-        return ('未找到内置打分模型 (%s)\n请确认模型文件随程序一起分发'
-                % PRAP_ONNX_NAME)
+        return '未找到内置打分组件\n请确认程序文件完整后重新安装'
     try:
         import onnxruntime  # noqa: F401
     except Exception:
-        return 'onnxruntime 运行时加载失败, 无法调用主观打分'
+        return '打分组件加载失败, 无法开启主观打分'
     return None
 
 
@@ -291,7 +291,8 @@ def prap_score_qimage(img):
             x = np.concatenate([a, a], axis=2)[None]
             acc += sess.run(None, {PRAP_INPUT_NAME: np.ascontiguousarray(x)})[0][0]
         vals = acc / len(rects)
-    return (PRAP_DIMS, [round(float(v), 4) for v in vals])
+    # 模型输出 6 项, 第 1 项不展示, 只取后五项 (噪声/细节/光晕/模糊/压缩)
+    return (PRAP_DIMS, [round(float(v), 4) for v in vals[1:]])
 
 
 def prap_score_frame(arr):
@@ -334,7 +335,7 @@ def _prap_col_layout(data, pt=8):
     dims, vals = data
     f = QFont(); f.setPointSize(pt)
     fm = QFontMetrics(f)
-    head = [PRAP_SHORT.get(d, d) for d in dims]
+    head = [PRAP_LABELS.get(d, d) for d in dims]
     nums = [('%.2f' % v) if v == v else '--' for v in vals]
     col_w = [max(fm.horizontalAdvance(head[i]), fm.horizontalAdvance(nums[i])) + 8
              for i in range(len(head))]
@@ -476,67 +477,71 @@ QDialog#helpDialog QPushButton#helpCloseBtn:pressed { background: %(accent_hover
 _HELP_TITLE = ('<h1>视频对比工具 - 使用帮助 <span class="ver">v%s</span></h1>\n'
                % APP_VERSION)
 
-_HELP_BODY = '''
-<a name="sec-func"></a>
+_HELP_BODY = ("""<a name="sec-func"></a>
 <h2><span class="bar">▍</span>功能说明</h2>
 <ul>
-<li><b>添加视频</b>：点「打开视频」按钮，或直接把视频文件 / 文件夹拖进窗口（记住上次打开的目录）。</li>
-<li><b>切换分屏</b>：勾选左侧列表实时切换分屏，最多 9 路（3×3）；添加后自动勾选前两个直接进入对比。</li>
-<li><b>同步播放</b>：所有分屏帧级时间戳对齐，解码慢时自动等最慢一路，同步优先于实时。</li>
-<li><b>帧进 / 帧退</b>：← / → 快捷键或工具栏 ⟲⟳ 按钮，所有分屏等全部解码到齐后一次性同帧切换（单击分屏画面不再步进，避免误触）。<b>单分屏步进</b>：暂停时每个分屏右上角还有「⏮ / ⏭」两个小按钮，只让<b>该分屏</b>前进 / 后退一帧，其余分屏画面保持不动 —— 用于多路视频帧时间不完全对齐时手动逐帧对齐（播放中按钮自动隐藏；连续点击 / 双击按钮会连续步进，不会触发画面缩放）；<b>帧进</b>直接沿用当前解码现场顺序取下一帧，瞬时切换且不弹“正在跳转”，只有<b>帧退</b>才需要向前重新定位（可能稍慢）。单分屏步进产生的偏移会<b>延续到播放阶段</b>：该分屏以自己的偏移时间戳与其他分屏同步播放（不再被拉回同一时间戳），暂停、拖动进度条后也保持，复位或重新勾选视频后清除；AB 分割模式下左右两半也各有一对步进按钮。</li>
-<li><b>进度条</b>：拖动 / 点击后所有分屏跳到同一时间点；鼠标悬浮显示该位置的时间点，并提示当前可用的入/出点操作。</li>
-<li><b>片段循环对比</b>：进度条上<b>右键</b>设<b>入点</b>（橙线），再移位置<b>右键</b>设<b>出点</b>（蓝线），播放自动在两点间循环，便于反复对比某一段；已设满时再次右键=清除并重设。左键按住竖线可拖动微调位置；鼠标悬浮到竖线上，顶部出现 ✕ 操作条，点击可单独删除入点 / 出点或全部删除。全屏进度条同样支持。</li>
-<li><b>全屏控制条</b>：全屏模式下鼠标移到屏幕底部浮现播放 / 暂停、复位按钮与进度条，支持拖动 seek，移开后自动隐藏。</li>
-<li><b>复位</b>：工具栏旋转箭头按钮（或 Home 键）让所有视频立即回到开头 00:00 并暂停，同时清除单分屏帧偏移；全屏控制条上也有同样的复位按钮。</li>
-<li><b>AB 对比 (单屏)</b>：工具栏「⇔ AB」按钮（恰好勾选 2 个视频时才会显示），两个视频合为一屏，拖中间分割线左右比较不同区域，滚轮 / 拖拽 / 双击同分屏；暂停时 A / B 两半右上角各自也有一对帧退 / 帧进按钮，可单独对齐其中一路（同样会延续到播放）。</li>
-<li><b>自动旋转</b>：带旋转元数据的视频（手机竖拍 / Rokid 眼镜等）自动转正显示，画面方向正常。</li>
-<li><b>缩放平移</b>：滚轮以鼠标为中心缩放，拖拽平移，所有分屏显示同一区域；双击在 适配 / 100% 间切换。</li>
-<li><b>跨屏准星</b>：鼠标所在分屏的内容位置，在其他分屏的相同内容点显示橙色定位准星（圆圈+十字），方便对齐比较。</li>
-<li><b>缩放徽章</b>：每个分屏右下角显示相对该路视频原生像素的缩放比例。</li>
-<li><b>分屏标题信息</b>：每个分屏左上角标题条依次显示 文件名、分辨率与帧率、编码格式（HEVC / H264 / AV1 等）、文件平均码率（如 12.5 Mbps），后面是当前解码方式（绿色=硬解，灰色 CPU=软解）。</li>
-<li><b>实时帧率 / 码率</b>：播放中每个分屏右上角显示实测显示帧率（绿色 fps）与实时码率（青色 kbps 徽章），按最近 1 秒视频时间内的 packet 字节数统计、每秒更新一次，暂停/帧进时隐藏（暂停时该位置改为单分屏帧退/帧进按钮）。</li>
-<li><b>主观打分（仅暂停时）</b>：暂停后点工具栏 ★ 按钮，用内置 PRAP 模型给各分屏当前画面打分，六维分数显示在分屏左下角；播放中 ★ 按钮禁用（解码+推理并发太耗性能），暂停即自动重算（详见下方「主观打分」章节）。</li>
-<li><b>多分辨率归一</b>：分辨率不同的视频自动以最高分辨率为基准归一，画面内容区域一致。</li>
-<li><b>内存保护</b>：系统可用内存低于 500MB 时，新勾选的分屏暂不自动解码，分屏内显示提示和「强行加载」按钮，由用户决定是否加载（加载后可能卡顿）。</li>
-<li><b>解码设置</b>：工具栏 ⚙ 按钮（帮助按钮左侧）弹出浮窗，可切换<b>软解 / 自动分配 / 指定硬解后端</b>（NVDEC/QSV/AMF/D3D11VA/DXVA2）。自动分配会把各路视频分摊到不同硬解设备，降低整机 CPU 占用；分屏左上角标题实时显示本路解码方式（绿色=硬解如 NVDEC，灰色 CPU=软解）。</li>
-<li><b>全屏对比</b>：F11 只保留分屏，F11 或 Esc 退出。</li>
+<li><b>添加视频</b>：点「打开视频」或拖入文件 / 文件夹（记住上次目录）。</li>
+<li><b>切换分屏</b>：左侧勾选实时切换，最多 9 路（3×3）；添加后默认勾选前两路。</li>
+<li><b>同步播放</b>：所有分屏按帧时间戳对齐，解码慢时等最慢一路。</li>
+<li><b>帧进 / 帧退</b>：← / → 或工具栏按钮，所有分屏同步步进。<b>单分屏步进</b>：暂停时每屏右上角「⏮ / ⏭」只让<b>该分屏</b>前进 / 后退一帧，用于手动对齐（播放中隐藏，双击可连续步进）；<b>帧进</b>顺序取下一帧、即时切换，不弹“正在跳转”，<b>帧退</b>需向前定位，稍慢。单分屏偏移<b>延续到播放阶段</b>，暂停、拖进度条后仍保持，复位或重新勾选后清除；AB 分割模式左右两半也各有一对步进按钮。</li>
+<li><b>进度条</b>：拖动 / 点击，所有分屏跳到同一时间点。</li>
+<li><b>片段循环</b>：进度条上<b>右键</b>设<b>入点</b>（橙线）/ <b>出点</b>（蓝线），播放自动循环；拖竖线微调，悬浮 ✕ 可删除；全屏条同样支持。</li>
+<li><b>复位</b>：工具栏旋转箭头按钮（或 Home 键）让所有视频回到 00:00 并暂停，清除单分屏偏移；全屏控制条也有复位按钮。</li>
+<li><b>AB 对比</b>：恰好勾选 2 路时显示「⇔ AB」，两路合为一屏分割对比，分割线可拖动；暂停时 A / B 两半也各有一对步进按钮。</li>
+<li><b>全屏控制条</b>：全屏下鼠标移至底部浮现播放 / 复位按钮与进度条，移开自动隐藏。</li>
+<li><b>缩放平移</b>：滚轮缩放、拖拽平移，所有分屏联动；双击切换适配 / 100%。</li>
+<li><b>跨屏准星</b>：鼠标位置在其他分屏同步显示橙色定位准星。</li>
+<li><b>缩放徽章</b>：分屏右下角显示缩放比例。</li>
+<li><b>分屏标题</b>：左上依次显示文件名、分辨率与帧率、编码格式、文件平均码率及解码方式（绿=硬解，灰 CPU=软解）。</li>
+<li><b>实时帧率 / 码率</b>：播放中右上角显示实测 fps 与码率；暂停时该位置改为步进按钮。</li>
+<li><b>主观打分（仅暂停时）</b>：暂停后点工具栏 ★ 给各分屏当前画面打分，结果显示在左下角；播放中禁用，暂停后自动重算。</li>
+<li><b>多分辨率归一</b>：不同分辨率以最高分辨率为基准对齐画面。</li>
+<li><b>内存保护</b>：可用内存低于 500MB 时，新勾选分屏需点「强行加载」。</li>
+<li><b>解码设置</b>：⚙ 中切换软解 / 自动分配 / 指定硬解后端。</li>
+<li><b>全屏对比</b>：F11 进入 / 退出，Esc 退出。</li>
 </ul>
 
 <a name="sec-score"></a>
 <h2><span class="bar">▍</span>主观打分</h2>
 <ul>
-<li><b>是什么</b>：工具栏星形 ★ 按钮调用内置 PRAP 打分模型（与图片文件夹对比工具同一个 <code>prap-v3-fp32.onnx</code>，口径一致、分数可直接对比），对每个分屏<b>当前暂停画面</b>计算六个维度的画质分数：<b>preBlur（前段模糊）/ noise（噪声）/ details（细节）/ halo（光晕）/ blur（模糊）/ compression（压缩损伤）</b>。分数表画在各分屏<b>左下角</b>（两行：上行维度名、下行数值，半透明黑底），多路超分 / 压缩结果谁好谁差一眼可见。</li>
-<li><b>仅暂停状态可用</b>：播放中 ★ 按钮自动置灰禁用——多路视频播放本身要解 4K 帧，再叠加多路模型推理会严重抢占 CPU、把播放拖卡，所以播放中不调用打分。需要打分请先暂停（空格 / ‖ 按钮）。</li>
-<li><b>操作</b>：暂停后点 ★（按钮高亮为蓝色），各分屏左下角先显示「正在计算主观打分…」，算完自动替换为六维分数表；再次点 ★ 取消高亮即关闭打分并清除所有分数。</li>
-<li><b>逐帧打分</b>：打分开启期间，暂停下按 ← / → 帧进帧退、点分屏右上角单帧按钮、拖进度条、点击跳转后，画面一变旧分数自动清除并对新画面重新打分；同一帧的结果会缓存（来回切回已算过的帧秒显，不重复计算）。</li>
-<li><b>自动跟随暂停</b>：打分开启时从暂停点继续播放，分数自动隐藏、按钮置灰；再次暂停后自动对新画面重新打分，无需再点按钮。</li>
-<li><b>AB 分割模式</b>：两路分割视图下 A / B 两侧分别打分，分数表显示在各自底角（缩放徽章上方一行），与分屏模式口径相同。</li>
-<li><b>性能与精度</b>：CPU 推理，限用系统一半线程 + 低优先级 + 一次只算一路（逐帧串行排队），后台线程执行，打分期间界面缩放 / 平移仍可操作；≤4K（3840×2160）整帧全分辨率推理，超过 4K 自动按 4K 分块逐块推理取平均（不降采样，避免分数失真）。实测 4K 单帧约 1~2 秒、1080p 约 0.2 秒，多路 4K 会依次排队出分，先算完的分屏先显示。</li>
-<li><b>依赖说明</b>：打分模型 <code>prap-v3-fp32.onnx</code> 与 onnxruntime 运行时随安装包一起分发；若模型缺失或运行时加载失败，点击 ★ 会提示原因且不会开启打分。</li>
+<li><b>操作</b>：暂停后点 ★（高亮蓝色），各分屏左下角先显示「正在计算主观打分…」，算完显示五项分数表；再点 ★ 关闭并清除。</li>
+<li><b>评分项</b>：噪声 / 细节 / 光晕 / 模糊 / 压缩。</li>
+<li><b>仅暂停可用</b>：播放中 ★ 禁用（多路解码时打分太耗性能），暂停后自动重算。</li>
+<li><b>逐帧更新</b>：暂停下帧进 / 帧退、拖进度条等画面变化后自动重打分；同一帧结果缓存秒显。</li>
+<li><b>AB 分割模式</b>：A / B 两侧分别打分，显示在各自底角。</li>
+<li><b>性能</b>：CPU 后台推理，一次一路；≤4K 整帧计算，超过 4K 分块计算（1080p 约 0.2 秒，4K 约 1~2 秒）。</li>
+<li><b>异常提示</b>：打分组件缺失或加载失败时，点击 ★ 会提示原因且不开启。</li>
 </ul>
 
 <a name="sec-keys"></a>
 <h2><span class="bar">▍</span>快捷键</h2>
 <table>
 <tr><td class="k"><span>空格</span></td><td>播放 / 暂停</td></tr>
-<tr><td class="k"><span>← / →</span></td><td>后退 / 前进一帧（所有分屏同步）</td></tr>
-<tr><td class="k"><span>Home</span></td><td>复位到开头（所有视频回到 00:00 并暂停）</td></tr>
+<tr><td class="k"><span>← / →</span></td><td>后退 / 前进一帧（全部分屏）</td></tr>
+<tr><td class="k"><span>Home</span></td><td>复位到开头并暂停</td></tr>
 <tr><td class="k"><span>滚轮</span></td><td>以鼠标为中心缩放</td></tr>
 <tr><td class="k"><span>拖拽</span></td><td>平移画面</td></tr>
-<tr><td class="k"><span>双击分屏</span></td><td>适配窗口 ↔ 100% 切换</td></tr>
+<tr><td class="k"><span>双击分屏</span></td><td>适配窗口 ↔ 100%</td></tr>
 <tr><td class="k"><span>F</span></td><td>适配窗口</td></tr>
 <tr><td class="k"><span>1</span></td><td>100% 像素显示</td></tr>
-<tr><td class="k"><span>F11</span></td><td>进入 / 退出全屏对比模式</td></tr>
+<tr><td class="k"><span>F11</span></td><td>进入 / 退出全屏对比</td></tr>
 <tr><td class="k"><span>Esc</span></td><td>退出全屏</td></tr>
 <tr><td class="k"><span>F1</span></td><td>打开本帮助</td></tr>
 </table>
-'''
+
+<a name="sec-about"></a>
+<h2><span class="bar">▍</span>关于</h2>
+<table>
+<tr><td class="k"><span>版本</span></td><td>视频对比工具 v""" + APP_VERSION + """</td></tr>
+<tr><td class="k"><span>联系人</span></td><td>lirizkd@qq.com</td></tr>
+</table>
+""")
 
 _HELP_STYLE = _help_style()
 _HELP_HTML = _HELP_STYLE + _HELP_TITLE + _HELP_BODY
 
 
-def show_help_dialog(parent=None):
+def show_help_dialog(parent=None, section=None):
     """模态帮助窗口: 顶部标题 + 左侧章节导航 + 右侧卡片式内容 + 底部关闭。"""
     c = get_colors()
     dlg = QDialog(parent)
@@ -613,9 +618,9 @@ def show_help_dialog(parent=None):
         else:
             tb.scrollToAnchor(anchor)
 
-    for i, (label, anchor) in enumerate((('功能说明', 'sec-func'),
-                                         ('主观打分', 'sec-score'),
-                                         ('快捷键', 'sec-keys'))):
+    nav_items = (('功能说明', 'sec-func'), ('主观打分', 'sec-score'),
+                 ('快捷键', 'sec-keys'), ('关于', 'sec-about'))
+    for i, (label, anchor) in enumerate(nav_items):
         nb = QPushButton(label)
         nb.setObjectName('helpNavBtn')
         nb.setCheckable(True)
@@ -627,6 +632,12 @@ def show_help_dialog(parent=None):
         nb.clicked.connect(lambda _checked=False, a=anchor, b=nb: _go(a, b))
         nav_lay.addWidget(nb)
         nav_btns.append(nb)
+    if section:
+        for nb, (_label, anchor) in zip(nav_btns, nav_items):
+            if anchor == section:
+                nb.setChecked(True)
+                QTimer.singleShot(0, lambda a=anchor, b=nb: _go(a, b))
+                break
     nav_lay.addStretch(1)
     nav_tip = QLabel('按 F1 可随时\n打开本帮助')
     nav_tip.setObjectName('helpNavTip')
@@ -3212,6 +3223,17 @@ class CompareWindow(QMainWindow):
         self.b_help = b_help
         b_help.clicked.connect(lambda: show_help_dialog(self))
         tool.addWidget(b_help)
+        # 关于按钮: 打开帮助的「关于」页 (版本 + 联系人)
+        self.btn_about = QPushButton()
+        self.btn_about.setObjectName('btnAbout')
+        self.btn_about.setIcon(self.style().standardIcon(QStyle.SP_MessageBoxInformation))
+        self.btn_about.setFixedWidth(30)
+        self.btn_about.setIconSize(QSize(16, 16))
+        self.btn_about.setToolTip('关于: 版本与联系方式')
+        self.btn_about.setCursor(Qt.PointingHandCursor)
+        self.btn_about.clicked.connect(
+            lambda: show_help_dialog(self, section='sec-about'))
+        tool.addWidget(self.btn_about)
         # 浅色/深色主题切换按钮 (共享主题模块提供图标与记忆)
         self.btn_theme = self.theme_ctl.make_button(self)
         tool.addWidget(self.btn_theme)
@@ -3221,7 +3243,7 @@ class CompareWindow(QMainWindow):
         # (纯图标按钮 sizeHint 偏高, 文字按钮偏矮, 锁死任意高度都会错位)
         for b in (self.btn_toggle_left, self.btn_play, b_prev, b_next,
                   self.btn_reset, self.btn_split, self.btn_fs, self.btn_score,
-                  self.btn_hw, b_help, self.btn_theme):
+                  self.btn_hw, b_help, self.btn_about, self.btn_theme):
             sp = b.sizePolicy()
             sp.setVerticalPolicy(QSizePolicy.Expanding)
             b.setSizePolicy(sp)

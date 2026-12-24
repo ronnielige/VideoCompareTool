@@ -62,11 +62,14 @@ def main():
     print('1. ★ 打分按钮纯图标 + tooltip OK (宽 %d)' % b.width())
 
     html = vc._HELP_HTML
-    for kw in ['主观打分', 'preBlur', 'noise', 'details', 'halo', 'blur',
-               'compression', '正在计算主观打分', '左下角', '仅暂停状态可用',
-               'prap-v3-fp32.onnx', '帧进']:
+    for kw in ['主观打分', '噪声', '细节', '光晕', '模糊', '压缩',
+               '正在计算主观打分', '左下角', '仅暂停可用', '帧进', '关于',
+               'lirizkd@qq.com']:
         assert kw in html, '帮助缺关键词: ' + kw
-    print('2. 帮助「主观打分」章节关键词齐全 OK')
+    for banned in ['preBlur', 'PRAP', 'prap', 'onnx', '模型', 'noise',
+                   'details', 'halo', 'blur', 'compression']:
+        assert banned not in html, '帮助不应出现: ' + banned
+    print('2. 帮助「主观打分」章节关键词齐全, 无模型名/英文维度 OK')
 
     # ---- 2. 模型缺失: 点击提示并拒绝开启 ----
     warned = []
@@ -87,7 +90,7 @@ def main():
     assert vc.prap_check_error() is None, '本机应可加载模型'
     print('3. 模型缺失时提示并拒绝开启 OK')
 
-    # ---- 3. 暂停态打分: 两路分屏各自出六维分数, 返回是否全为数值 ----
+    # ---- 3. 暂停态打分: 两路分屏各自出五项中文维度分数, 返回是否全为数值 ----
     tmpdir = tempfile.mkdtemp(prefix="vc_prap_")
     vids = []
     for i, c in enumerate([(200, 40, 40), (40, 200, 40)]):
@@ -112,7 +115,10 @@ def main():
     for p in win.panes:
         dims, vals = p._prap_vals
         assert dims == vc.PRAP_DIMS, dims
-        assert len(vals) == 6 and all(isinstance(v, float) for v in vals)
+        assert len(dims) == 5 and len(vals) == 5 and all(isinstance(v, float) for v in vals)
+        f, head, nums, col_w, rh = vc._prap_col_layout(p._prap_vals)
+        assert head == ['噪声', '细节', '光晕', '模糊', '压缩'], head
+        assert len(nums) == 5 and all(n != '--' for n in nums), nums
     assert p0._prap_vals[1] != p1._prap_vals[1] or True   # 两路画面不同, 数值可为任意
     assert win._prap_cache, '结果应写入帧缓存'
     print('4. 暂停态两路打分 OK:', [p._prap_vals[1][:3] for p in win.panes])

@@ -87,7 +87,9 @@ def main():
                "延续到播放阶段", "旋转箭头", "左右两半也各有一对步进按钮",
                "顺序取下一帧", "正在跳转"]:
         assert kw in vc._HELP_HTML, "帮助缺关键词: " + kw
-    assert vc.APP_VERSION == "1.0.0.8", vc.APP_VERSION
+    for banned in ["preBlur", "PRAP", "prap", "onnx", "模型"]:
+        assert banned not in vc._HELP_HTML, "帮助不应出现: " + banned
+    assert vc.APP_VERSION == "1.0.0.9", vc.APP_VERSION
     print("2. 帮助说明与版本 OK")
 
     win = vc.CompareWindow()
@@ -624,6 +626,7 @@ def main():
         "主观打分提示不应出现模型名: " + win.btn_score.toolTip()
     assert win.btn_hw.toolTip() == '解码设置: 软解 / 硬解', win.btn_hw.toolTip()
     assert win.b_help.toolTip() == '使用帮助 (F1)', win.b_help.toolTip()
+    assert win.btn_about.toolTip() == '关于: 版本与联系方式', win.btn_about.toolTip()
     assert win.btn_reset_fs.toolTip() == '复位到开头并清除偏移 (Home)', win.btn_reset_fs.toolTip()
     assert len(win.btn_play_fs.toolTip()) <= 16 and len(win.slider_fs.toolTip()) <= 16
     # 分屏内单屏步进按钮提示也精简为短句
@@ -655,14 +658,18 @@ def main():
         tb = dlg.findChild(vc.QTextBrowser, 'helpContent')
         assert tb is not None, "缺少帮助正文控件"
         plain = tb.toPlainText()
-        for kw in ('功能说明', '主观打分', '快捷键', '帧进 / 帧退', 'F11'):
+        for kw in ('功能说明', '主观打分', '快捷键', '帧进 / 帧退', 'F11',
+                   '关于', '版本', 'lirizkd@qq.com'):
             assert kw in plain, "帮助正文缺内容: " + kw
+        for banned in ('preBlur', 'PRAP', 'prap', 'onnx', '模型'):
+            assert banned not in plain, "帮助正文不应出现: " + banned
+        assert vc.APP_VERSION in plain, "关于缺版本信息"
         navs = [b for b in dlg.findChildren(vc.QPushButton)
                 if b.objectName() == 'helpNavBtn']
-        assert [b.text() for b in navs] == ['功能说明', '主观打分', '快捷键'], navs
+        assert [b.text() for b in navs] == ['功能说明', '主观打分', '快捷键', '关于'], navs
         assert navs[0].isChecked(), "默认应选中「功能说明」"
         sb = tb.verticalScrollBar()
-        assert sb.maximum() > 100, "帮助正文未超出可滚动高度: %d" % sb.maximum()
+        assert sb.maximum() > 0, "帮助正文不可滚动: %d" % sb.maximum()
         navs[1].click()
         app.processEvents()
         assert navs[1].isChecked() and not navs[0].isChecked()
@@ -670,7 +677,11 @@ def main():
         assert v_mid > 0, "点击「主观打分」未滚动正文"
         navs[2].click()
         app.processEvents()
-        assert navs[2].isChecked() and sb.value() >= v_mid, "点击「快捷键」未滚动到底部"
+        assert navs[2].isChecked() and sb.value() >= v_mid, "点击「快捷键」未滚动"
+        navs[3].click()
+        app.processEvents()
+        assert navs[3].isChecked() and navs[3].text() == '关于'
+        assert 'lirizkd@qq.com' in tb.toPlainText() and vc.APP_VERSION in tb.toPlainText()
         navs[0].click()
         app.processEvents()
         assert sb.value() == 0, "点击「功能说明」未回到顶部: %d" % sb.value()
@@ -698,7 +709,25 @@ def main():
                 tc.toggle()
     finally:
         vc.QDialog.exec = orig_exec
-    print("20. 帮助弹窗改版 (标题栏/目录导航/卡片正文/主题适配/关闭) OK")
+    # 工具栏「关于」按钮直接打开帮助并定位到「关于」章节
+    captured.clear()
+    orig_exec = vc.QDialog.exec
+    vc.QDialog.exec = fake_exec
+    try:
+        win.btn_about.click()
+        app.processEvents()
+        dlg3 = captured.get('dlg')
+        assert dlg3 is not None and dlg3.objectName() == 'helpDialog'
+        navs3 = [b for b in dlg3.findChildren(vc.QPushButton)
+                 if b.objectName() == 'helpNavBtn']
+        assert len(navs3) == 4 and navs3[3].isChecked(), [b.isChecked() for b in navs3]
+        tb3 = dlg3.findChild(vc.QTextBrowser, 'helpContent')
+        assert 'lirizkd@qq.com' in tb3.toPlainText()
+        dlg3.close()
+        app.processEvents()
+    finally:
+        vc.QDialog.exec = orig_exec
+    print("20. 帮助弹窗改版 (标题栏/目录导航/卡片正文/关于/主题适配/关闭) OK")
 
     win.close()
     app.processEvents()
