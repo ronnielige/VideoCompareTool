@@ -320,6 +320,48 @@ QComboBox QAbstractItemView {
     outline: 0;
 }
 
+/* ---------- 非原生 QFileDialog (文件夹多选/保存等): 内部控件必须跟随主题 ----------
+   默认 Fusion 对话框内部视图/输入框用系统浅色 palette, 深色主题下会白底浅字看不清 */
+QFileDialog { background: $window; color: $text; }
+QFileDialog QLabel { color: $text; background: transparent; }
+QFileDialog QLineEdit {
+    background: $surface; color: $text; border: 1px solid $border_strong;
+    border-radius: 6px; padding: 4px 8px;
+    selection-background-color: $accent; selection-color: #ffffff;
+}
+QFileDialog QLineEdit:focus { border-color: $accent; }
+QFileDialog QLineEdit:disabled { color: $text_3; background: $window; }
+QFileDialog QTreeView, QFileDialog QListView, QFileDialog QTableView,
+QFileDialog QColumnView {
+    background: $surface; color: $text;
+    alternate-background-color: $panel;
+    border: 1px solid $border; border-radius: 6px;
+    selection-background-color: $selected; selection-color: $accent_text;
+    outline: 0;
+}
+QFileDialog QTreeView::item, QFileDialog QListView::item, QFileDialog QTableView::item {
+    padding: 4px 6px; color: $text;
+}
+QFileDialog QTreeView::item:hover, QFileDialog QListView::item:hover,
+QFileDialog QTableView::item:hover { background: $surface_hover; }
+QFileDialog QTreeView::item:selected, QFileDialog QListView::item:selected,
+QFileDialog QTableView::item:selected { background: $selected; color: $accent_text; }
+QFileDialog QHeaderView::section {
+    background: $panel; color: $text_2; border: none;
+    border-bottom: 1px solid $border; padding: 4px 8px;
+}
+QFileDialog QToolButton {
+    background: $surface; color: $text; border: 1px solid $border;
+    border-radius: 5px; padding: 3px;
+}
+QFileDialog QToolButton:hover { background: $surface_hover; border-color: $border_strong; }
+QFileDialog QToolButton:pressed, QFileDialog QToolButton:checked {
+    background: $accent_soft; border-color: $accent;
+}
+QFileDialog QToolButton:disabled { background: $window; color: $text_3; }
+QFileDialog QSplitter::handle { background: $border; }
+QFileDialog QDialogButtonBox QPushButton { min-width: 76px; }
+
 /* ---------- 全屏底部悬浮控制条(始终深色) ---------- */
 QFrame#fsBar {
     background: rgba(18, 20, 26, 215);
