@@ -89,7 +89,7 @@ def main():
         assert kw in vc._HELP_HTML, "帮助缺关键词: " + kw
     for banned in ["preBlur", "PRAP", "prap", "onnx", "模型"]:
         assert banned not in vc._HELP_HTML, "帮助不应出现: " + banned
-    assert vc.APP_VERSION == "1.0.0.10", vc.APP_VERSION
+    assert vc.APP_VERSION == "1.0.0.11", vc.APP_VERSION
     print("2. 帮助说明与版本 OK")
 
     win = vc.CompareWindow()

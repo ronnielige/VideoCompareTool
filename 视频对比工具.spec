@@ -7,7 +7,7 @@ a = Analysis(
     pathex=['..'],   # 共享主题模块 ui_theme.py 位于上级目录
     binaries=[],
     datas=[('icon.png', '.'), ('icon.ico', '.'),
-           ('prap-v3-fp32.onnx', '.')],
+           ('prap-v3-fp32.dat', '.')],
     hiddenimports=['onnxruntime', 'onnxruntime.capi.onnxruntime_pybind11_state'],
     hookspath=[],
     hooksconfig={},

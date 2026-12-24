@@ -63,6 +63,7 @@ def main():
 
     html = vc._HELP_HTML
     for kw in ['主观打分', '噪声', '细节', '光晕', '模糊', '压缩',
+               '数值含义', '0~1', '越大',
                '正在计算主观打分', '左下角', '仅暂停可用', '帧进', '关于',
                'lirizkd@qq.com']:
         assert kw in html, '帮助缺关键词: ' + kw
@@ -88,7 +89,16 @@ def main():
         vc.prap_check_error = orig_check
         QMessageBox.warning = orig_warn
     assert vc.prap_check_error() is None, '本机应可加载模型'
-    print('3. 模型缺失时提示并拒绝开启 OK')
+    # 模型文件必须为加密打包的 .dat, 明文 onnx 不随程序分发
+    mp = vc.prap_model_path()
+    assert mp is not None and mp.suffix == '.dat' and mp.name == 'prap-v3-fp32.dat', mp
+    raw = mp.read_bytes()
+    assert raw[:4] == b'VCX1' and b'onnx' not in raw[:64].lower()
+    dec = vc._load_prap_model(mp)
+    assert dec[:8] == b'\x08\x06\x12\x00' or dec[:1] == b'\x08', dec[:8]
+    assert len(dec) > 1000000
+    print('3. 模型缺失时提示并拒绝开启 + 加密模型文件 OK')
+
 
     # ---- 3. 暂停态打分: 两路分屏各自出五项中文维度分数, 返回是否全为数值 ----
     tmpdir = tempfile.mkdtemp(prefix="vc_prap_")

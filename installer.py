@@ -262,6 +262,15 @@ class InstallWorker(QThread):
                 done += 1
                 if done % 5 == 0 or done == total:
                     self.progress.emit(done, total, str(rel))
+            # 旧版安装目录残留的明文打分模型 (<= v1.0.0.10) 一并清理,
+            # 避免升级后安装目录里仍能直接拿到原始 onnx 文件
+            for legacy in (target / '_internal' / 'prap-v3-fp32.onnx',
+                           target / 'prap-v3-fp32.onnx'):
+                try:
+                    if legacy.exists():
+                        legacy.unlink()
+                except OSError:
+                    pass
             self.finished_ok.emit(str(target))
         except Exception as e:
             self.failed.emit(str(e))

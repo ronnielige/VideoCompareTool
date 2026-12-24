@@ -14,6 +14,8 @@ import os
 import math
 import sys
 import time
+import zlib
+import hashlib
 import queue
 import threading
 from collections import deque
@@ -45,7 +47,7 @@ from ui_theme import (ThemeController, build_qss, load_theme, transport_icon,
                       get_colors, apply_titlebar_theme)
 
 APP_NAME = "视频对比工具"
-APP_VERSION = "1.0.0.10"     # 重大更新后由用户指定升级
+APP_VERSION = "1.0.0.11"     # 重大更新后由用户指定升级
 MAX_PANES = 9
 LOW_MEM_THRESHOLD_MB = 500   # 系统可用内存低于此值时新分屏暂不自动加载(等用户强行加载)
 FRAME_CACHE = 3          # 每路帧缓存上限(播放时解码线程领先上限)
@@ -177,7 +179,11 @@ PRAP_DIMS = ['noise', 'details', 'halo', 'blur', 'compression']
 PRAP_LABELS = {'noise': '噪声', 'details': '细节', 'halo': '光晕',
                'blur': '模糊', 'compression': '压缩'}
 PRAP_INPUT_NAME = 'auto6params/input:0'
-PRAP_ONNX_NAME = 'prap-v3-fp32.onnx'
+# 打分模型不以原始 onnx 明文随安装包分发: 打包为压缩 + 流加密的 .dat,
+# 加载时在内存解密后直接交给 onnxruntime (磁盘上全程没有明文模型文件)。
+PRAP_MODEL_NAME = 'prap-v3-fp32.dat'
+_PRAP_MAGIC = b'VCX1'
+_PRAP_KEY = bytes.fromhex('b2881e9330c276d01f626308fafe9205') + bytes.fromhex('9bab1efafc3d778690603f022894ef8f')
 PRAP_4K_W = 3840        # ≤4K 整帧一次推理; 更大按 4K 分块逐块推理取平均
 PRAP_4K_H = 2160
 _prap_session = None    # 懒加载的 CPU 会话 (仅打分 worker 线程使用, 串行调用)
@@ -185,8 +191,44 @@ _prap_failed = False    # 会话加载失败只尝试一次
 _prap_sess_lock = threading.Lock()
 
 
+def _prap_keystream(n):
+    """按 32 字节块生成 SHA-256 密钥流 (计数器模式, 仅用于模型文件混淆保护)。"""
+    out = bytearray()
+    ctr = 0
+    while len(out) < n:
+        out += hashlib.sha256(_PRAP_KEY + ctr.to_bytes(4, 'little')).digest()
+        ctr += 1
+    return bytes(out[:n])
+
+
+def _prap_xor(data):
+    """与密钥流逐字节异或 (加解密同一函数)。"""
+    if not data:
+        return b''
+    ks = _prap_keystream(len(data))
+    return (int.from_bytes(data, 'big')
+            ^ int.from_bytes(ks, 'big')).to_bytes(len(data), 'big')
+
+
+def pack_prap_model(src_path, dst_path=None):
+    """维护用: 把明文打分模型压缩加密写成 .dat (与 _load_prap_model 互逆)。"""
+    raw = Path(src_path).read_bytes()
+    blob = _PRAP_MAGIC + _prap_xor(zlib.compress(raw, 6))
+    dst = Path(dst_path) if dst_path else Path(__file__).parent / PRAP_MODEL_NAME
+    dst.write_bytes(blob)
+    return dst
+
+
+def _load_prap_model(path):
+    """读取加密模型文件, 解压解密后返回 onnx 字节串 (仅内存, 不落盘)。"""
+    raw = Path(path).read_bytes()
+    if raw[:len(_PRAP_MAGIC)] != _PRAP_MAGIC:
+        raise ValueError('bad prap model header')
+    return zlib.decompress(_prap_xor(raw[len(_PRAP_MAGIC):]))
+
+
 def prap_model_path():
-    """查找打分模型: 打包后 exe 同目录或 _internal (_MEIPASS) / 源码运行时脚本同目录。"""
+    """查找加密打分模型: 打包后在 exe 目录 / _internal (_MEIPASS), 源码在脚本目录。"""
     bases = []
     if getattr(sys, 'frozen', False):
         bases.append(Path(sys.executable).parent)
@@ -196,7 +238,7 @@ def prap_model_path():
     else:
         bases.append(Path(__file__).parent)
     for base in bases:
-        p = base / PRAP_ONNX_NAME
+        p = base / PRAP_MODEL_NAME
         if p.exists():
             return p
     return None
@@ -232,8 +274,9 @@ def get_prap_session():
             # 限系统一半线程 (留线程给 UI / 解码), 实测全核反而因争用更慢
             so.intra_op_num_threads = max(1, (os.cpu_count() or 8) // 2)
             so.inter_op_num_threads = 1
+            model_bytes = _load_prap_model(p)   # 内存解密, 不写回磁盘
             _prap_session = ort.InferenceSession(
-                str(p), so, providers=['CPUExecutionProvider'])
+                model_bytes, so, providers=['CPUExecutionProvider'])
         except Exception:
             _prap_failed = True
             return None
@@ -411,11 +454,11 @@ def _help_style():
         'table { border-collapse: collapse; width: 100%%; margin-top: 4px; }'
         'td { padding: 7px 10px; border-bottom: 1px solid %s; vertical-align: top; }'
         'td.k { color: %s; font-weight: 600; white-space: nowrap; width: 130px; }'
-        'td.k span { color: %s; background-color: %s; font-family: Consolas, "Courier New", monospace; font-size: 12px; }'
+        'td.k span { color: %s; background-color: transparent; font-family: Consolas, "Courier New", monospace; font-size: 12px; }'
         '</style>'
     ) % (c['text'], c['text'], c['text_2'], c['accent_text'], c['accent'],
          c['text'], c['accent_text'], c['accent_soft'], c['border'],
-         c['accent_text'], c['accent_text'], c['accent_soft'])
+         c['accent_text'], c['accent_text'])
 
 
 def _help_dialog_qss(c):
@@ -500,6 +543,7 @@ _HELP_BODY = ("""<a name="sec-func"></a>
 <ul>
 <li><b>操作</b>：暂停后点 ★ 或按 M（高亮蓝色），各分屏左下角先显示「正在计算主观打分…」，算完显示五项分数表；再点 ★ 或再按 M 关闭并清除。</li>
 <li><b>评分项</b>：噪声 / 细节 / 光晕 / 模糊 / 压缩。</li>
+<li><b>数值含义</b>：五项取值均为 0~1，越大表示该项特征越明显——噪声：画面颗粒/噪点；细节：纹理细节的丰富度；光晕：边缘亮边/过锐光晕；模糊：发虚/失焦程度；压缩：块效应等压缩损伤。</li>
 <li><b>仅暂停可用</b>：播放中 ★ 禁用（多路解码时打分太耗性能），暂停后自动重算。</li>
 <li><b>逐帧更新</b>：暂停下帧进 / 帧退、拖进度条等画面变化后自动重打分；同一帧结果缓存秒显。</li>
 <li><b>AB 分割模式</b>：A / B 两侧分别打分，显示在各自底角。</li>
@@ -2168,56 +2212,77 @@ class VideoPane(QWidget):
                     if self._hw_backend else 'CPU')
         hw_txt = "  ·  %s" % hw_label
         p.fillRect(0, 0, self.width(), 24, QColor(0, 0, 0, 150))
-        f = QFont(); f.setPointSize(9)
-        p.setFont(f)
-        fm_t = QFontMetrics(f)
-        # 暂停态右上角要给单分屏帧步进按钮让位; 名称过长时省略中间, 保证
-        # 后面的编码格式/码率/解码方式始终可见
-        rects = self._step_btn_rects()
-        right_edge = (rects[0].left() - 6) if rects else (self.width() - 8)
-        avail = max(0, right_edge - 8)
-        name_avail = avail - fm_t.horizontalAdvance(
-            "  %s%s" % (info, hw_txt))
-        if name_avail > 36 and fm_t.horizontalAdvance(name) > name_avail:
-            name = fm_t.elidedText(name, Qt.ElideMiddle, int(name_avail))
-        base_txt = "%s  %s" % (name, info)
-        p.setPen(QColor(240, 240, 240))
-        p.drawText(8, 16, base_txt)
-        if hw_txt:
-            p.setPen(QColor(140, 235, 160) if self._hw_backend
-                     else QColor(150, 155, 165))
-            p.drawText(8 + fm_t.horizontalAdvance(base_txt), 16, hw_txt)
-        # 右上角: 实时码率(青色) + 播放帧率(绿色), 播放中且样本充足才显示
-        # 从右往左排: fps 最右, 码率紧邻其左, EOF 再往左避让
+
+        # ---- 右上角实时码率(青色) + 播放帧率(绿色): 先算占位, 标题据此避让 ----
+        # 从右往左排: fps 最右, 码率紧邻其左; 标题/解码方式不得压到它们下面
         playing = bool(getattr(self.window(), "playing", False))
         f2 = QFont(); f2.setPointSize(8)
-        fm2 = QFontMetrics(f2)
+        p.setFont(f2)
+        fm2 = p.fontMetrics()
         right_x = self.width() - 6
+        stat_boxes = []    # (x, w, text, color)
         if playing:
             br = self.measured_bitrate()
             if br is not None:
                 btxt = "%d kbps" % br
                 bw_ = fm2.horizontalAdvance(btxt) + 12
                 bx = right_x - bw_
-                p.fillRect(bx, 3, bw_, 18, QColor(0, 0, 0, 150))
-                p.setPen(QColor(120, 200, 255))
-                p.setFont(f2)
-                p.drawText(bx + 6, 16, btxt)
+                stat_boxes.append((bx, bw_, btxt, QColor(120, 200, 255)))
                 right_x = bx - 4
             fps_m = self.measured_fps()
             if fps_m is not None:
                 ftxt = "%d fps" % fps_m
                 fw_ = fm2.horizontalAdvance(ftxt) + 12
                 fx = right_x - fw_
-                p.fillRect(fx, 3, fw_, 18, QColor(0, 0, 0, 150))
-                p.setPen(QColor(120, 230, 140))
-                p.setFont(f2)
-                p.drawText(fx + 6, 16, ftxt)
+                stat_boxes.append((fx, fw_, ftxt, QColor(120, 230, 140)))
                 right_x = fx - 44
+
+        # ---- 左侧标题: 必须用 painter 的真实字体度量 (高 DPI 缩放下
+        # QFontMetrics(f) 比 drawText 实际字宽偏大, 会在解码徽章前空出一大段);
+        # 右侧给步进按钮 / 实时帧率码率让位, 过长时省略中间文件名保证编码、
+        # 码率、解码方式可见; 极端窄窗口裁剪标题, 绝不压到右侧数据 ----
+        f = QFont(); f.setPointSize(9)
+        p.setFont(f)
+        fm_t = p.fontMetrics()
+        rects = self._step_btn_rects()
+        if rects:
+            right_edge = rects[0].left() - 6
+        elif stat_boxes:
+            right_edge = min(b[0] for b in stat_boxes) - 6
+        else:
+            right_edge = self.width() - 8
+        right_edge = max(8.0, float(right_edge))
+        avail = max(0.0, right_edge - 12.0)
+        tail = "  %s%s" % (info, hw_txt)
+        name_avail = avail - fm_t.horizontalAdvance(tail)
+        if name and fm_t.horizontalAdvance(name) > name_avail:
+            if name_avail > 24:
+                name = fm_t.elidedText(name, Qt.ElideMiddle, int(name_avail))
+            else:
+                name = ""
+        base_txt = ("%s  %s" % (name, info)) if name else info
+        p.save()
+        p.setClipRect(QRectF(0, 0, right_edge, 24))
+        p.setPen(QColor(240, 240, 240))
+        p.drawText(8, 16, base_txt)
+        if hw_txt:
+            p.setPen(QColor(140, 235, 160) if self._hw_backend
+                     else QColor(150, 155, 165))
+            p.drawText(8 + fm_t.horizontalAdvance(base_txt), 16, hw_txt)
+        p.restore()
+
+        for bx, bw_, txt, col in stat_boxes:
+            p.fillRect(bx, 3, bw_, 18, QColor(0, 0, 0, 150))
+            p.setPen(col)
+            p.setFont(f2)
+            p.drawText(bx + 6, 16, txt)
         if self._status == "eof":
+            stats_left = min([b[0] for b in stat_boxes],
+                             default=self.width() - 6.0)
+            eof_x = max(8.0, stats_left - 6.0 - fm2.horizontalAdvance("EOF"))
             p.setPen(QColor(210, 170, 70))
-            p.setFont(QFont())
-            p.drawText(right_x, 16, "EOF")
+            p.setFont(f2)
+            p.drawText(eof_x, 16, "EOF")
         # 右下角缩放徽章: 相对本路视频原生像素的缩放比例
         if self._disp is not None:
             z = rect[4] * self._virt_scale()
@@ -2401,12 +2466,17 @@ class WipePane(QWidget):
         return self.pa._disp is not None or self.pb._disp is not None
 
     # ---- 标题条布局 (给步进按钮让位, 过长文件名省略) ----
-    def _title_entries(self):
-        """返回 [(side, pt, txt, bar_x, bar_w, text_x)] (与 paint/tooltip 共用)。"""
+    def _title_entries(self, fm=None):
+        """返回 [(side, pt, txt, bar_x, bar_w, text_x)] (与 paint/tooltip 共用)。
+
+        fm 传入 painter.fontMetrics() 时与 drawText 使用同一缩放后度量,
+        避免高 DPI 下 QFontMetrics(f) 与实际字宽不一致导致错位/空隙。
+        """
         W = float(self.width())
         dx = self._divider_x()
-        f = QFont(); f.setPointSize(10)
-        fm = QFontMetrics(f)
+        if fm is None:
+            f = QFont(); f.setPointSize(10)
+            fm = QFontMetrics(f)
         out = []
         for side, pt in ((0, self.pa), (1, self.pb)):
             meta = pt.meta
@@ -2496,12 +2566,15 @@ class WipePane(QWidget):
         p.setRenderHint(QPainter.Antialiasing, False)
         # 标题: 左 A / 右 B(半透明黑条, 与分屏标题一致); 暂停时给各自右上角
         # 的单分屏步进按钮让位, 标题过长时省略中间文件名
-        for _side, _pt, txt, bar_x, tw, text_x in self._title_entries():
+        for _side, _pt, txt, bar_x, tw, text_x in self._title_entries(p.fontMetrics()):
             if tw <= 0:
                 continue
             p.fillRect(bar_x, 0, tw, 22, QColor(0, 0, 0, 150))
+            p.save()
+            p.setClipRect(QRectF(bar_x, 0, tw, 22))
             p.setPen(QColor(240, 240, 240))
             p.drawText(QPointF(text_x, 15), txt)
+            p.restore()
         # 缩放徽章: 左下 A 路 / 右下 B 路(相对各自原生像素的缩放比例, 同分屏)
         for pt, align_left in ((self.pa, True), (self.pb, False)):
             if pt._disp is None:
