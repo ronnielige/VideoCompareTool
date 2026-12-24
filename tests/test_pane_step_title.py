@@ -87,7 +87,7 @@ def main():
                "延续到播放阶段", "旋转箭头", "左右两半也各有一对步进按钮",
                "顺序取下一帧", "正在跳转"]:
         assert kw in vc._HELP_HTML, "帮助缺关键词: " + kw
-    assert vc.APP_VERSION == "1.0.0.7", vc.APP_VERSION
+    assert vc.APP_VERSION == "1.0.0.8", vc.APP_VERSION
     print("2. 帮助说明与版本 OK")
 
     win = vc.CompareWindow()
@@ -560,6 +560,145 @@ def main():
         pa.source.request_seek = orig_seek
         pa.source.request_advance = orig_adv
     print("17. 帧进免 seek 快进: 缓存同步命中 / 顺序解码补帧 / 不弹“正在跳转” OK")
+
+    # ---- 18. 全屏悬浮控制条: 复位按钮 ----
+    assert win.btn_reset_fs.parent() is win._fs_bar, "全屏复位按钮不在悬浮条内"
+    assert win.btn_reset_fs.objectName() == 'btnResetFs'
+    assert win.btn_reset_fs.text() == '', "全屏复位按钮应为纯图标"
+    assert not win.btn_reset_fs.icon().isNull(), "全屏复位按钮缺少旋转箭头图标"
+    assert win.btn_reset_fs.width() <= 40, win.btn_reset_fs.width()
+    assert '复位' in win.btn_reset_fs.toolTip() and 'Home' in win.btn_reset_fs.toolTip()
+    pm_fs = win.btn_reset_fs.icon().pixmap(20, 20).toImage()
+    n_ink = 0
+    for yy in range(pm_fs.height()):
+        for xx in range(pm_fs.width()):
+            if pm_fs.pixelColor(xx, yy).alpha() > 80:
+                n_ink += 1
+    assert n_ink > 20, "全屏复位图标像素过少: %d" % n_ink
+    win._show_fs_bar()
+    app.processEvents()
+    assert win._fs_bar.isVisible() and win.btn_reset_fs.isVisible(), "全屏条复位按钮未显示"
+    g = win.btn_reset_fs.geometry()
+    assert g.left() >= 0 and g.right() <= win._fs_bar.width(), (g, win._fs_bar.width())
+    assert g.height() >= 20, g
+    # 先制造单分屏偏移 + 播放中, 点全屏条复位: 暂停 / 清偏移 / 全部回 00:00
+    win.btn_reset.click()
+    assert wait_seek(app, win), "步骤18前复位超时"
+    win.seek_all(1.0)
+    assert wait_seek(app, win)
+    assert pump(app, lambda: pa.displayed_pts() >= 0.95 and pb.displayed_pts() >= 0.95, 3)
+    click(app, pb, QPointF(pb.step_btn_rect(+1).center()))
+    assert wait_seek(app, win), "全屏复位测试单屏帧进超时"
+    assert win._off(pb) != 0.0, "未产生单屏偏移"
+    win.play()
+    app.processEvents()
+    win.btn_reset_fs.click()
+    assert wait_seek(app, win), "全屏条复位超时"
+    assert not win.playing, "全屏条复位应暂停播放"
+    assert win._clock_t == 0.0, win._clock_t
+    assert win._off(pa) == 0.0 and win._off(pb) == 0.0, "全屏条复位未清除单屏偏移"
+    assert win.slider.value() == 0 and win.slider_fs.value() == 0
+    assert win.btn_play_fs.text() == '▶', win.btn_play_fs.text()
+    assert pump(app, lambda: all(p.displayed_pts() is not None and p.displayed_pts() <= 0.05
+                                 for p in win.panes), 3), \
+        "全屏条复位后未回到开头: %s" % [p.displayed_pts() for p in win.panes]
+    win._fs_bar.hide()
+    app.processEvents()
+    print("18. 全屏悬浮控制条复位按钮 (纯图标/显示/暂停+清偏移+回00:00) OK")
+
+    # ---- 19. 按钮 tooltip 精简: 单行短提示, 打分提示不含模型名 ----
+    tb_layout = win.tool_bar_widget.layout()
+    tbtns = [tb_layout.itemAt(i).widget() for i in range(tb_layout.count())
+             if isinstance(tb_layout.itemAt(i).widget(), vc.QPushButton)]
+    assert tbtns, "工具栏无按钮"
+    for b in tbtns:
+        tip = b.toolTip()
+        assert tip, "按钮缺少 tooltip: %r" % b.objectName()
+        assert '\n' not in tip, "tooltip 仍为多行: %s %r" % (b.objectName(), tip)
+        assert len(tip) <= 24, "tooltip 仍过长: %s (%d) %r" % (b.objectName(), len(tip), tip)
+    assert win.btn_reset.toolTip() == '复位到开头并清除偏移 (Home)', win.btn_reset.toolTip()
+    assert win.btn_split.toolTip() == 'AB 对比: 两路合为一屏分割对比', win.btn_split.toolTip()
+    assert win.btn_fs.toolTip() == '全屏对比 (F11)', win.btn_fs.toolTip()
+    assert win.btn_score.toolTip() == '主观打分: 仅暂停可用 (播放中禁用)', win.btn_score.toolTip()
+    assert 'PRAP' not in win.btn_score.toolTip() and 'prap' not in win.btn_score.toolTip(), \
+        "主观打分提示不应出现模型名: " + win.btn_score.toolTip()
+    assert win.btn_hw.toolTip() == '解码设置: 软解 / 硬解', win.btn_hw.toolTip()
+    assert win.b_help.toolTip() == '使用帮助 (F1)', win.b_help.toolTip()
+    assert win.btn_reset_fs.toolTip() == '复位到开头并清除偏移 (Home)', win.btn_reset_fs.toolTip()
+    assert len(win.btn_play_fs.toolTip()) <= 16 and len(win.slider_fs.toolTip()) <= 16
+    # 分屏内单屏步进按钮提示也精简为短句
+    pa._hover_title_tooltip(QPointF(pa.step_btn_rect(+1).center()))
+    assert pa.toolTip() == '本屏前进一帧', pa.toolTip()
+    pa._hover_title_tooltip(QPointF(pa.step_btn_rect(-1).center()))
+    assert pa.toolTip() == '本屏后退一帧', pa.toolTip()
+    pa._hover_title_tooltip(QPointF(pa.width() / 2, pa.height() / 2))
+    print("19. 按钮 tooltip 精简为单行短提示, 打分提示去掉模型名 OK")
+
+    # ---- 20. 帮助弹窗: 卡片式布局 + 目录导航 + 主题样式 ----
+    captured = {}
+    orig_exec = vc.QDialog.exec
+
+    def fake_exec(self):
+        captured['dlg'] = self
+        self.show()
+        app.processEvents()
+
+    vc.QDialog.exec = fake_exec
+    try:
+        vc.show_help_dialog(win)
+        app.processEvents()
+        dlg = captured.get('dlg')
+        assert dlg is not None and dlg.objectName() == 'helpDialog', "帮助弹窗未使用新样式"
+        assert dlg.width() >= 760 and dlg.height() >= 560, dlg.size()
+        ss = dlg.styleSheet()
+        assert 'helpHeader' in ss and 'helpCard' in ss and 'helpNavBtn' in ss
+        tb = dlg.findChild(vc.QTextBrowser, 'helpContent')
+        assert tb is not None, "缺少帮助正文控件"
+        plain = tb.toPlainText()
+        for kw in ('功能说明', '主观打分', '快捷键', '帧进 / 帧退', 'F11'):
+            assert kw in plain, "帮助正文缺内容: " + kw
+        navs = [b for b in dlg.findChildren(vc.QPushButton)
+                if b.objectName() == 'helpNavBtn']
+        assert [b.text() for b in navs] == ['功能说明', '主观打分', '快捷键'], navs
+        assert navs[0].isChecked(), "默认应选中「功能说明」"
+        sb = tb.verticalScrollBar()
+        assert sb.maximum() > 100, "帮助正文未超出可滚动高度: %d" % sb.maximum()
+        navs[1].click()
+        app.processEvents()
+        assert navs[1].isChecked() and not navs[0].isChecked()
+        v_mid = sb.value()
+        assert v_mid > 0, "点击「主观打分」未滚动正文"
+        navs[2].click()
+        app.processEvents()
+        assert navs[2].isChecked() and sb.value() >= v_mid, "点击「快捷键」未滚动到底部"
+        navs[0].click()
+        app.processEvents()
+        assert sb.value() == 0, "点击「功能说明」未回到顶部: %d" % sb.value()
+        close_btn = dlg.findChild(vc.QPushButton, 'helpCloseBtn')
+        assert close_btn is not None and close_btn.text() == '关闭'
+        close_btn.click()
+        app.processEvents()
+        assert not dlg.isVisible(), "关闭按钮未关闭帮助弹窗"
+        # 主题切换后帮助 html/弹窗配色跟随变化
+        tc = win.theme_ctl
+        old_theme = tc.theme
+        css_old = vc._help_style()
+        tc.toggle()
+        css_new = vc._help_style()
+        try:
+            assert css_new != css_old, "帮助正文配色未跟随主题变化"
+            vc.show_help_dialog(win)
+            dlg2 = captured.get('dlg')
+            assert dlg2 is not None and dlg2 is not dlg
+            assert dlg2.styleSheet() != ss, "帮助弹窗样式未跟随主题变化"
+            dlg2.close()
+            app.processEvents()
+        finally:
+            if tc.theme != old_theme:
+                tc.toggle()
+    finally:
+        vc.QDialog.exec = orig_exec
+    print("20. 帮助弹窗改版 (标题栏/目录导航/卡片正文/主题适配/关闭) OK")
 
     win.close()
     app.processEvents()

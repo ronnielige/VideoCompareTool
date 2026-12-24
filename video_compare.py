@@ -44,7 +44,7 @@ if _THEME_PARENT not in sys.path:
 from ui_theme import ThemeController, build_qss, load_theme, transport_icon, get_colors
 
 APP_NAME = "视频对比工具"
-APP_VERSION = "1.0.0.7"     # 重大更新后由用户指定升级
+APP_VERSION = "1.0.0.8"     # 重大更新后由用户指定升级
 MAX_PANES = 9
 LOW_MEM_THRESHOLD_MB = 500   # 系统可用内存低于此值时新分屏暂不自动加载(等用户强行加载)
 FRAME_CACHE = 3          # 每路帧缓存上限(播放时解码线程领先上限)
@@ -392,22 +392,93 @@ def draw_prap_pending(p, x0, bottom, text='正在计算主观打分…', align_r
 
 
 # ------------------------------------------------------------ 帮助窗口
-_HELP_STYLE = (
-    '<style>'
-    'body { font-family: "Microsoft YaHei", sans-serif; font-size: 13px; color: #2b3440; }'
-    'h1 { font-size: 17px; color: #16324f; margin: 2px 0 10px 0; }'
-    'h2 { font-size: 14px; color: #24527d; margin: 16px 0 6px 0; }'
-    'li { margin: 3px 0; }'
-    'table { border-collapse: collapse; width: 100%; }'
-    'td { padding: 4px 8px; border-bottom: 1px solid #e4e8ee; vertical-align: top; }'
-    'td.k { color: #1b4b7a; font-weight: 600; white-space: nowrap; width: 130px; }'
-    '</style>'
-)
+def _help_style():
+    """帮助正文 CSS (跟随当前主题配色)。"""
+    c = get_colors()
+    return (
+        '<style>'
+        'body { font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif; font-size: 13px; color: %s; }'
+        'h1 { font-size: 20px; font-weight: 600; color: %s; margin: 0 0 10px 0; }'
+        'h1 .ver { color: %s; font-size: 12px; font-weight: 400; }'
+        'h2 { font-size: 15px; font-weight: 600; color: %s; margin: 20px 0 8px 0; }'
+        'h2 .bar { color: %s; font-weight: 700; }'
+        'ul { margin: 0; }'
+        'li { margin: 4px 0; }'
+        'b { color: %s; }'
+        'code { font-family: Consolas, "Courier New", monospace; color: %s; background-color: %s; }'
+        'table { border-collapse: collapse; width: 100%%; margin-top: 4px; }'
+        'td { padding: 7px 10px; border-bottom: 1px solid %s; vertical-align: top; }'
+        'td.k { color: %s; font-weight: 600; white-space: nowrap; width: 130px; }'
+        'td.k span { color: %s; background-color: %s; font-family: Consolas, "Courier New", monospace; font-size: 12px; }'
+        '</style>'
+    ) % (c['text'], c['text'], c['text_2'], c['accent_text'], c['accent'],
+         c['text'], c['accent_text'], c['accent_soft'], c['border'],
+         c['accent_text'], c['accent_text'], c['accent_soft'])
 
-_HELP_HTML = _HELP_STYLE + '''
-<h1>视频对比工具 - 使用帮助 <span style="color:#8a94a2;font-size:12px;">v{APP_VERSION}</span></h1>
 
-<h2>功能说明</h2>
+def _help_dialog_qss(c):
+    """帮助弹窗专属样式 (只作用于 objectName=helpDialog 的弹窗及其子控件)。"""
+    return '''
+QDialog#helpDialog { background: %(window)s; }
+QDialog#helpDialog QFrame#helpHeader {
+    background: %(toolbar)s; border: none; border-bottom: 1px solid %(border)s;
+}
+QDialog#helpDialog QLabel#helpBadge {
+    background: %(accent)s; color: #ffffff; border-radius: 12px;
+    font-size: 22px; font-weight: 700; padding: 0;
+}
+QDialog#helpDialog QLabel#helpTitle { color: %(text)s; font-size: 18px; font-weight: 600; }
+QDialog#helpDialog QLabel#helpSub { color: %(text_2)s; font-size: 12px; }
+QDialog#helpDialog QPushButton#helpCloseX {
+    background: transparent; border: none; color: %(text_2)s;
+    font-size: 15px; border-radius: 8px; padding: 0;
+}
+QDialog#helpDialog QPushButton#helpCloseX:hover {
+    background: %(surface_hover)s; color: %(text)s;
+}
+QDialog#helpDialog QFrame#helpNav {
+    background: %(panel)s; border: 1px solid %(border)s; border-radius: 12px;
+}
+QDialog#helpDialog QLabel#helpNavTitle {
+    color: %(text_3)s; font-size: 11px; font-weight: 600; padding: 4px 8px 2px 8px;
+}
+QDialog#helpDialog QPushButton#helpNavBtn {
+    background: transparent; border: none; border-radius: 8px; color: %(text)s;
+    text-align: left; padding: 8px 12px; font-size: 13px; font-weight: 400;
+}
+QDialog#helpDialog QPushButton#helpNavBtn:hover { background: %(surface_hover)s; }
+QDialog#helpDialog QPushButton#helpNavBtn:checked {
+    background: %(selected)s; color: %(accent_text)s; font-weight: 600;
+}
+QDialog#helpDialog QLabel#helpNavTip {
+    color: %(text_3)s; font-size: 11px; padding: 4px 8px 6px 8px;
+}
+QDialog#helpDialog QFrame#helpCard {
+    background: %(surface)s; border: 1px solid %(border)s; border-radius: 12px;
+}
+QDialog#helpDialog QTextBrowser#helpContent {
+    background: transparent; border: none; color: %(text)s;
+    padding: 10px 14px 10px 16px;
+}
+QDialog#helpDialog QFrame#helpFooter {
+    background: %(window)s; border: none; border-top: 1px solid %(border)s;
+}
+QDialog#helpDialog QLabel#helpFootTip { color: %(text_2)s; font-size: 12px; }
+QDialog#helpDialog QPushButton#helpCloseBtn {
+    background: %(accent)s; color: #ffffff; border: none; border-radius: 8px;
+    padding: 8px 22px; font-size: 13px; font-weight: 600;
+}
+QDialog#helpDialog QPushButton#helpCloseBtn:hover { background: %(accent_hover)s; }
+QDialog#helpDialog QPushButton#helpCloseBtn:pressed { background: %(accent_hover)s; }
+''' % c
+
+
+_HELP_TITLE = ('<h1>视频对比工具 - 使用帮助 <span class="ver">v%s</span></h1>\n'
+               % APP_VERSION)
+
+_HELP_BODY = '''
+<a name="sec-func"></a>
+<h2><span class="bar">▍</span>功能说明</h2>
 <ul>
 <li><b>添加视频</b>：点「打开视频」按钮，或直接把视频文件 / 文件夹拖进窗口（记住上次打开的目录）。</li>
 <li><b>切换分屏</b>：勾选左侧列表实时切换分屏，最多 9 路（3×3）；添加后自动勾选前两个直接进入对比。</li>
@@ -415,8 +486,8 @@ _HELP_HTML = _HELP_STYLE + '''
 <li><b>帧进 / 帧退</b>：← / → 快捷键或工具栏 ⟲⟳ 按钮，所有分屏等全部解码到齐后一次性同帧切换（单击分屏画面不再步进，避免误触）。<b>单分屏步进</b>：暂停时每个分屏右上角还有「⏮ / ⏭」两个小按钮，只让<b>该分屏</b>前进 / 后退一帧，其余分屏画面保持不动 —— 用于多路视频帧时间不完全对齐时手动逐帧对齐（播放中按钮自动隐藏；连续点击 / 双击按钮会连续步进，不会触发画面缩放）；<b>帧进</b>直接沿用当前解码现场顺序取下一帧，瞬时切换且不弹“正在跳转”，只有<b>帧退</b>才需要向前重新定位（可能稍慢）。单分屏步进产生的偏移会<b>延续到播放阶段</b>：该分屏以自己的偏移时间戳与其他分屏同步播放（不再被拉回同一时间戳），暂停、拖动进度条后也保持，复位或重新勾选视频后清除；AB 分割模式下左右两半也各有一对步进按钮。</li>
 <li><b>进度条</b>：拖动 / 点击后所有分屏跳到同一时间点；鼠标悬浮显示该位置的时间点，并提示当前可用的入/出点操作。</li>
 <li><b>片段循环对比</b>：进度条上<b>右键</b>设<b>入点</b>（橙线），再移位置<b>右键</b>设<b>出点</b>（蓝线），播放自动在两点间循环，便于反复对比某一段；已设满时再次右键=清除并重设。左键按住竖线可拖动微调位置；鼠标悬浮到竖线上，顶部出现 ✕ 操作条，点击可单独删除入点 / 出点或全部删除。全屏进度条同样支持。</li>
-<li><b>全屏控制条</b>：全屏模式下鼠标移到屏幕底部浮现播放 / 暂停与进度条，支持拖动 seek，移开后自动隐藏。</li>
-<li><b>复位</b>：工具栏旋转箭头按钮（或 Home 键）让所有视频立即回到开头 00:00 并暂停，同时清除单分屏帧偏移。</li>
+<li><b>全屏控制条</b>：全屏模式下鼠标移到屏幕底部浮现播放 / 暂停、复位按钮与进度条，支持拖动 seek，移开后自动隐藏。</li>
+<li><b>复位</b>：工具栏旋转箭头按钮（或 Home 键）让所有视频立即回到开头 00:00 并暂停，同时清除单分屏帧偏移；全屏控制条上也有同样的复位按钮。</li>
 <li><b>AB 对比 (单屏)</b>：工具栏「⇔ AB」按钮（恰好勾选 2 个视频时才会显示），两个视频合为一屏，拖中间分割线左右比较不同区域，滚轮 / 拖拽 / 双击同分屏；暂停时 A / B 两半右上角各自也有一对帧退 / 帧进按钮，可单独对齐其中一路（同样会延续到播放）。</li>
 <li><b>自动旋转</b>：带旋转元数据的视频（手机竖拍 / Rokid 眼镜等）自动转正显示，画面方向正常。</li>
 <li><b>缩放平移</b>：滚轮以鼠标为中心缩放，拖拽平移，所有分屏显示同一区域；双击在 适配 / 100% 间切换。</li>
@@ -431,7 +502,8 @@ _HELP_HTML = _HELP_STYLE + '''
 <li><b>全屏对比</b>：F11 只保留分屏，F11 或 Esc 退出。</li>
 </ul>
 
-<h2>主观打分</h2>
+<a name="sec-score"></a>
+<h2><span class="bar">▍</span>主观打分</h2>
 <ul>
 <li><b>是什么</b>：工具栏星形 ★ 按钮调用内置 PRAP 打分模型（与图片文件夹对比工具同一个 <code>prap-v3-fp32.onnx</code>，口径一致、分数可直接对比），对每个分屏<b>当前暂停画面</b>计算六个维度的画质分数：<b>preBlur（前段模糊）/ noise（噪声）/ details（细节）/ halo（光晕）/ blur（模糊）/ compression（压缩损伤）</b>。分数表画在各分屏<b>左下角</b>（两行：上行维度名、下行数值，半透明黑底），多路超分 / 压缩结果谁好谁差一眼可见。</li>
 <li><b>仅暂停状态可用</b>：播放中 ★ 按钮自动置灰禁用——多路视频播放本身要解 4K 帧，再叠加多路模型推理会严重抢占 CPU、把播放拖卡，所以播放中不调用打分。需要打分请先暂停（空格 / ‖ 按钮）。</li>
@@ -443,43 +515,152 @@ _HELP_HTML = _HELP_STYLE + '''
 <li><b>依赖说明</b>：打分模型 <code>prap-v3-fp32.onnx</code> 与 onnxruntime 运行时随安装包一起分发；若模型缺失或运行时加载失败，点击 ★ 会提示原因且不会开启打分。</li>
 </ul>
 
-<h2>快捷键</h2>
+<a name="sec-keys"></a>
+<h2><span class="bar">▍</span>快捷键</h2>
 <table>
-<tr><td class="k">空格</td><td>播放 / 暂停</td></tr>
-<tr><td class="k">← / →</td><td>后退 / 前进一帧（所有分屏同步）</td></tr>
-<tr><td class="k">Home</td><td>复位到开头（所有视频回到 00:00 并暂停）</td></tr>
-<tr><td class="k">滚轮</td><td>以鼠标为中心缩放</td></tr>
-<tr><td class="k">拖拽</td><td>平移画面</td></tr>
-<tr><td class="k">双击分屏</td><td>适配窗口 ↔ 100% 切换</td></tr>
-<tr><td class="k">F</td><td>适配窗口</td></tr>
-<tr><td class="k">1</td><td>100% 像素显示</td></tr>
-<tr><td class="k">F11</td><td>进入 / 退出全屏对比模式</td></tr>
-<tr><td class="k">Esc</td><td>退出全屏</td></tr>
-<tr><td class="k">F1</td><td>打开本帮助</td></tr>
+<tr><td class="k"><span>空格</span></td><td>播放 / 暂停</td></tr>
+<tr><td class="k"><span>← / →</span></td><td>后退 / 前进一帧（所有分屏同步）</td></tr>
+<tr><td class="k"><span>Home</span></td><td>复位到开头（所有视频回到 00:00 并暂停）</td></tr>
+<tr><td class="k"><span>滚轮</span></td><td>以鼠标为中心缩放</td></tr>
+<tr><td class="k"><span>拖拽</span></td><td>平移画面</td></tr>
+<tr><td class="k"><span>双击分屏</span></td><td>适配窗口 ↔ 100% 切换</td></tr>
+<tr><td class="k"><span>F</span></td><td>适配窗口</td></tr>
+<tr><td class="k"><span>1</span></td><td>100% 像素显示</td></tr>
+<tr><td class="k"><span>F11</span></td><td>进入 / 退出全屏对比模式</td></tr>
+<tr><td class="k"><span>Esc</span></td><td>退出全屏</td></tr>
+<tr><td class="k"><span>F1</span></td><td>打开本帮助</td></tr>
 </table>
-'''.replace('{APP_VERSION}', APP_VERSION)
+'''
+
+_HELP_STYLE = _help_style()
+_HELP_HTML = _HELP_STYLE + _HELP_TITLE + _HELP_BODY
 
 
 def show_help_dialog(parent=None):
-    """模态帮助窗口: 功能项 + 快捷键。"""
+    """模态帮助窗口: 顶部标题 + 左侧章节导航 + 右侧卡片式内容 + 底部关闭。"""
+    c = get_colors()
     dlg = QDialog(parent)
+    dlg.setObjectName('helpDialog')
     dlg.setWindowTitle('使用帮助 - %s' % APP_NAME)
     if parent is not None:
         dlg.setWindowIcon(parent.windowIcon())
-    dlg.resize(640, 660)
-    lay = QVBoxLayout(dlg)
-    lay.setContentsMargins(14, 14, 14, 12)
+    dlg.setModal(True)
+    dlg.resize(900, 700)
+    dlg.setMinimumSize(760, 560)
+    dlg.setStyleSheet(_help_dialog_qss(c))
+
+    root = QVBoxLayout(dlg)
+    root.setContentsMargins(0, 0, 0, 0)
+    root.setSpacing(0)
+
+    # ---- 顶部标题栏 ----
+    header = QFrame()
+    header.setObjectName('helpHeader')
+    hl = QHBoxLayout(header)
+    hl.setContentsMargins(24, 18, 18, 18)
+    hl.setSpacing(14)
+    badge = QLabel('?')
+    badge.setObjectName('helpBadge')
+    badge.setFixedSize(44, 44)
+    badge.setAlignment(Qt.AlignCenter)
+    hl.addWidget(badge)
+    tbox = QVBoxLayout()
+    tbox.setContentsMargins(0, 0, 0, 0)
+    tbox.setSpacing(2)
+    title = QLabel('%s · 使用帮助' % APP_NAME)
+    title.setObjectName('helpTitle')
+    sub = QLabel('版本 v%s  ·  功能说明与快捷键' % APP_VERSION)
+    sub.setObjectName('helpSub')
+    tbox.addWidget(title)
+    tbox.addWidget(sub)
+    hl.addLayout(tbox)
+    hl.addStretch(1)
+    btn_x = QPushButton('✕')
+    btn_x.setObjectName('helpCloseX')
+    btn_x.setFixedSize(32, 32)
+    btn_x.setCursor(Qt.PointingHandCursor)
+    btn_x.setToolTip('关闭 (Esc)')
+    btn_x.clicked.connect(dlg.reject)
+    hl.addWidget(btn_x)
+    root.addWidget(header)
+
+    # ---- 主体: 左侧目录 + 右侧内容卡片 ----
     tb = QTextBrowser()
+    tb.setObjectName('helpContent')
     tb.setFrameShape(QFrame.NoFrame)
-    tb.setHtml(_HELP_HTML)
-    lay.addWidget(tb, 1)
-    row = QHBoxLayout()
-    row.addStretch(1)
+    tb.setHtml(_help_style() + _HELP_BODY)
+
+    body = QHBoxLayout()
+    body.setContentsMargins(18, 16, 18, 16)
+    body.setSpacing(14)
+
+    nav = QFrame()
+    nav.setObjectName('helpNav')
+    nav.setFixedWidth(168)
+    nav_lay = QVBoxLayout(nav)
+    nav_lay.setContentsMargins(10, 12, 10, 10)
+    nav_lay.setSpacing(4)
+    nav_title = QLabel('目录')
+    nav_title.setObjectName('helpNavTitle')
+    nav_lay.addWidget(nav_title)
+    nav_btns = []
+
+    def _go(anchor, btn):
+        for b in nav_btns:
+            b.setChecked(b is btn)
+        if anchor == 'sec-func':
+            tb.verticalScrollBar().setValue(0)
+        else:
+            tb.scrollToAnchor(anchor)
+
+    for i, (label, anchor) in enumerate((('功能说明', 'sec-func'),
+                                         ('主观打分', 'sec-score'),
+                                         ('快捷键', 'sec-keys'))):
+        nb = QPushButton(label)
+        nb.setObjectName('helpNavBtn')
+        nb.setCheckable(True)
+        nb.setAutoExclusive(True)
+        nb.setCursor(Qt.PointingHandCursor)
+        nb.setFixedHeight(36)
+        if i == 0:
+            nb.setChecked(True)
+        nb.clicked.connect(lambda _checked=False, a=anchor, b=nb: _go(a, b))
+        nav_lay.addWidget(nb)
+        nav_btns.append(nb)
+    nav_lay.addStretch(1)
+    nav_tip = QLabel('按 F1 可随时\n打开本帮助')
+    nav_tip.setObjectName('helpNavTip')
+    nav_lay.addWidget(nav_tip)
+    body.addWidget(nav)
+
+    card = QFrame()
+    card.setObjectName('helpCard')
+    card_lay = QVBoxLayout(card)
+    card_lay.setContentsMargins(0, 0, 0, 0)
+    card_lay.setSpacing(0)
+    card_lay.addWidget(tb)
+    body.addWidget(card, 1)
+    root.addLayout(body, 1)
+
+    # ---- 底部操作栏 ----
+    footer = QFrame()
+    footer.setObjectName('helpFooter')
+    fl = QHBoxLayout(footer)
+    fl.setContentsMargins(24, 12, 20, 14)
+    fl.setSpacing(10)
+    tip = QLabel('提示：按 Esc 或点右下角「关闭」返回主界面')
+    tip.setObjectName('helpFootTip')
+    fl.addWidget(tip)
+    fl.addStretch(1)
     b_close = QPushButton('关闭')
-    b_close.setFixedWidth(88)
+    b_close.setObjectName('helpCloseBtn')
+    b_close.setFixedWidth(98)
+    b_close.setCursor(Qt.PointingHandCursor)
+    b_close.setDefault(True)
     b_close.clicked.connect(dlg.accept)
-    row.addWidget(b_close)
-    lay.addLayout(row)
+    fl.addWidget(b_close)
+    root.addWidget(footer)
+
     dlg.exec()
 
 
@@ -1243,18 +1424,18 @@ class VideoListItemWidget(QWidget):
         self.checkbox = QCheckBox(self._full_name)
         self.checkbox.setChecked(checked)
         self.checkbox.setCursor(Qt.PointingHandCursor)
-        self.checkbox.setToolTip('勾选 = 参与对比分屏; 长按拖动可调整顺序')
+        self.checkbox.setToolTip('勾选参与对比，长按拖动排序')
         # 允许勾选框被压缩到比文字更窄: 文件名再长 ✕ 也固定在最右可见,
         # 超宽部分由 resizeEvent 中段省略号截断
         self.checkbox.setMinimumWidth(1)
         # 悬浮显示完整绝对路径(文件名可能被截断)
         self.setToolTip(self.path)
-        self.checkbox.setToolTip(self.path + '\n\n勾选 = 参与对比分屏')
+        self.checkbox.setToolTip(self.path + '\n勾选参与对比')
         lay.addWidget(self.checkbox, 1)
         self.btn = QPushButton('✕')
         self.btn.setObjectName('btnRemove')
         self.btn.setFixedSize(20, 20)
-        self.btn.setToolTip('从列表移除该视频')
+        self.btn.setToolTip('从列表移除')
         self.btn.clicked.connect(lambda: self.removeClicked.emit(self))
         lay.addWidget(self.btn)
         # 左键长按拖动: 行背景与勾选框上都支持 (✕ 按钮除外)。
@@ -1433,7 +1614,7 @@ class VideoPane(QWidget):
         self._lowmem_msg = ""
         self._force_cb = None            # 窗口回调: force_cb(idx, meta)
         self._load_btn = QPushButton('⚠ 强行加载', self)
-        self._load_btn.setToolTip('系统可用内存不足, 强行加载可能导致卡顿或不稳定')
+        self._load_btn.setToolTip('内存不足，强行加载可能卡顿')
         self._load_btn.setCursor(Qt.PointingHandCursor)
         self._load_btn.setStyleSheet(
             'QPushButton { background: #fff3cd; color: #7a5b00;'
@@ -1745,7 +1926,7 @@ class VideoPane(QWidget):
     def _hover_title_tooltip(self, pos):
         hit = self._step_btn_hit(pos)
         if hit is not None:
-            tip = '仅本分屏后退一帧' if hit < 0 else '仅本分屏前进一帧'
+            tip = '本屏后退一帧' if hit < 0 else '本屏前进一帧'
         else:
             tip = self.meta["path"] if (self._title_hit(pos) and self.meta) else ""
         if self.toolTip() != tip:
@@ -2408,8 +2589,8 @@ class WipePane(QWidget):
         hit = self._step_btn_hit(pos)
         if hit is not None:
             side, direction = hit
-            tip = '%s分屏%s一帧' % ('左侧 A ' if side == 0 else '右侧 B ',
-                                   '后退' if direction < 0 else '前进')
+            tip = '%s 屏%s一帧' % ('A' if side == 0 else 'B',
+                                  '后退' if direction < 0 else '前进')
         elif pos.y() <= 22:
             for _side, pt, _txt, bar_x, tw, _tx in self._title_entries():
                 if bar_x <= pos.x() <= bar_x + tw and pt.meta is not None:
@@ -2899,7 +3080,7 @@ class CompareWindow(QMainWindow):
         lv.addLayout(grid)
         self.video_list = VideoList(self)
         self.video_list.setObjectName('videoList')
-        self.video_list.setToolTip('拖动视频可调整分屏顺序')
+        self.video_list.setToolTip('拖动调整分屏顺序')
         lv.addWidget(self.video_list, 1)
         self.left_panel = left
         splitter.addWidget(left)
@@ -2917,7 +3098,7 @@ class CompareWindow(QMainWindow):
         self.btn_toggle_left = QPushButton('⟨')
         self.btn_toggle_left.setObjectName('btnToggleLeft')
         self.btn_toggle_left.setFixedWidth(32)
-        self.btn_toggle_left.setToolTip('隐藏/显示左侧视频列表')
+        self.btn_toggle_left.setToolTip('显示/隐藏视频列表')
         self.btn_toggle_left.clicked.connect(self.toggle_left_panel)
         tool.addWidget(self.btn_toggle_left)
         # 播放控制: 纯图标按钮, 文字去掉(快捷键说明移到 tooltip)
@@ -2939,7 +3120,7 @@ class CompareWindow(QMainWindow):
         b_prev.setIconSize(QSize(18, 18))
         b_prev.setFixedWidth(34)
         b_prev.setCursor(Qt.PointingHandCursor)
-        b_prev.setToolTip('后退一帧 (← 方向键)')
+        b_prev.setToolTip('后退一帧 (←)')
         b_prev.clicked.connect(lambda: self.step(-1))
         tool.addWidget(b_prev)
         b_next = QPushButton()
@@ -2948,7 +3129,7 @@ class CompareWindow(QMainWindow):
         b_next.setIconSize(QSize(18, 18))
         b_next.setFixedWidth(34)
         b_next.setCursor(Qt.PointingHandCursor)
-        b_next.setToolTip('前进一帧 (→ 方向键)')
+        b_next.setToolTip('前进一帧 (→)')
         b_next.clicked.connect(lambda: self.step(+1))
         tool.addWidget(b_next)
         self._btn_prev, self._btn_next = b_prev, b_next
@@ -2960,14 +3141,13 @@ class CompareWindow(QMainWindow):
         self.btn_reset.setIconSize(QSize(18, 18))
         self.btn_reset.setFixedWidth(34)
         self.btn_reset.setCursor(Qt.PointingHandCursor)
-        self.btn_reset.setToolTip(
-            '复位到开头: 所有视频回到 00:00 并暂停, 清除单分屏帧偏移 (Home 键)')
+        self.btn_reset.setToolTip('复位到开头并清除偏移 (Home)')
         self.btn_reset.clicked.connect(self.reset_all)
         tool.addWidget(self.btn_reset)
         self.slider = SeekSlider(Qt.Horizontal)
         self.slider.win = self
         self.slider.setRange(0, 0)
-        self.slider.setToolTip('单击/拖动: 所有视频跳到对应时间点')
+        self.slider.setToolTip('单击/拖动跳转所有分屏')
         self.slider.sliderPressed.connect(self._on_slider_press)
         self.slider.sliderReleased.connect(self._on_slider_release)
         self.slider.valueChanged.connect(self._on_slider_moved)
@@ -2981,14 +3161,12 @@ class CompareWindow(QMainWindow):
         self.btn_split.setCheckable(True)
         # 仅恰好勾选 2 个视频时显示(其他时候隐藏), rebuild_panes 维护
         self.btn_split.setVisible(False)
-        self.btn_split.setToolTip('AB 对比 (单屏): 恰好勾选 2 个视频时可用,\n'
-                                  '两个视频合为一屏, 中间分割线可左右拖拽,\n'
-                                  '左半显示 A、右半显示 B, 滚轮/拖拽/双击同分屏')
+        self.btn_split.setToolTip('AB 对比: 两路合为一屏分割对比')
         self.btn_split.clicked.connect(self._toggle_split_mode)
         tool.addWidget(self.btn_split)
         self.btn_fs = QPushButton('⛶')
         self.btn_fs.setObjectName('btnFs')
-        self.btn_fs.setToolTip('全屏对比模式: 只保留分屏 (F11 进入, F11 或 Esc 退出)')
+        self.btn_fs.setToolTip('全屏对比 (F11)')
         self.btn_fs.clicked.connect(self.toggle_fullscreen_mode)
         tool.addWidget(self.btn_fs)
         # 主观打分按钮 (星形纯图标, 不占文字和进度条宽度): 仅暂停时可用
@@ -3001,10 +3179,7 @@ class CompareWindow(QMainWindow):
         self.btn_score.setIconSize(QSize(18, 18))
         self.btn_score.setFixedWidth(30)
         self.btn_score.setCursor(Qt.PointingHandCursor)
-        self.btn_score.setToolTip(
-            '主观打分 (暂停时可用): 调用内置 PRAP 模型对当前暂停画面\n'
-            '逐分屏打分, 六维分数显示在各分屏左下角。\n'
-            '播放中不调用(太耗性能), 请先暂停; 再次点击关闭并清除分数')
+        self.btn_score.setToolTip('主观打分: 仅暂停可用 (播放中禁用)')
         self.btn_score.clicked.connect(self._on_score_btn)
         tool.addWidget(self.btn_score)
         # 解码设置按钮(齿轮): 点击弹出浮窗配置软解/自动分配/指定硬解后端。
@@ -3024,7 +3199,7 @@ class CompareWindow(QMainWindow):
         self.btn_hw.setIcon(QIcon(pm_gear))
         self.btn_hw.setIconSize(QSize(18, 18))
         self.btn_hw.setFixedWidth(30)   # 高度不锁, 与左侧按钮取同一布局高度
-        self.btn_hw.setToolTip('解码设置: 软解 / 自动分配硬解 / 指定硬解后端')
+        self.btn_hw.setToolTip('解码设置: 软解 / 硬解')
         self.btn_hw.setCursor(Qt.PointingHandCursor)
         self.btn_hw.clicked.connect(self._show_decode_settings)
         tool.addWidget(self.btn_hw)
@@ -3032,7 +3207,7 @@ class CompareWindow(QMainWindow):
         b_help.setIcon(self.style().standardIcon(QStyle.SP_MessageBoxQuestion))
         b_help.setFixedWidth(30)
         b_help.setIconSize(QSize(16, 16))
-        b_help.setToolTip('使用帮助: 功能项与快捷键 (F1)')
+        b_help.setToolTip('使用帮助 (F1)')
         b_help.setCursor(Qt.PointingHandCursor)
         self.b_help = b_help
         b_help.clicked.connect(lambda: show_help_dialog(self))
@@ -3094,10 +3269,21 @@ class CompareWindow(QMainWindow):
         self.btn_play_fs.setToolTip('播放/暂停 (空格)')
         self.btn_play_fs.clicked.connect(self.toggle_play)
         fl.addWidget(self.btn_play_fs)
+        # 全屏悬浮条复位按钮: 深色底用亮色旋转箭头, 与工具栏复位同功能
+        self._ic_reset_fs = transport_icon('reset', '#eef1f5')
+        self.btn_reset_fs = QPushButton()
+        self.btn_reset_fs.setObjectName('btnResetFs')
+        self.btn_reset_fs.setIcon(self._ic_reset_fs)
+        self.btn_reset_fs.setIconSize(QSize(16, 16))
+        self.btn_reset_fs.setFixedWidth(34)
+        self.btn_reset_fs.setCursor(Qt.PointingHandCursor)
+        self.btn_reset_fs.setToolTip('复位到开头并清除偏移 (Home)')
+        self.btn_reset_fs.clicked.connect(self.reset_all)
+        fl.addWidget(self.btn_reset_fs)
         self.slider_fs = SeekSlider(Qt.Horizontal)
         self.slider_fs.win = self
         self.slider_fs.setRange(0, 0)
-        self.slider_fs.setToolTip('拖动: 所有视频跳到对应时间点')
+        self.slider_fs.setToolTip('拖动跳转所有分屏')
         self.slider_fs.sliderPressed.connect(self._on_slider_press)
         self.slider_fs.sliderReleased.connect(self._on_slider_release)
         self.slider_fs.valueChanged.connect(self._on_slider_moved)
@@ -3637,7 +3823,7 @@ class CompareWindow(QMainWindow):
             rb = QRadioButton(label)
             if isinstance(val, str) and val != 'auto' and not probes.get(val):
                 rb.setEnabled(False)
-                rb.setToolTip('本机不可用 (无对应设备或驱动)')
+                rb.setToolTip('本机不可用')
             rb.setChecked(self._hw_mode == val)
             rb.toggled.connect(
                 lambda on, val=val: self._set_hw_mode(val) if on else None)
@@ -4840,7 +5026,7 @@ class CompareWindow(QMainWindow):
             self._left_anim.setStartValue(0)
             self._left_anim.setEndValue(width)
             self.btn_toggle_left.setText('⟨')
-            self.btn_toggle_left.setToolTip('隐藏左侧视频列表')
+            self.btn_toggle_left.setToolTip('隐藏视频列表')
         else:
             # 收起: 记住当前宽度, 滑到 0 后再真正 hide
             width = max(0, self.splitter.sizes()[0])
@@ -4848,7 +5034,7 @@ class CompareWindow(QMainWindow):
             self._left_anim.setStartValue(width)
             self._left_anim.setEndValue(0)
             self.btn_toggle_left.setText('⟩')
-            self.btn_toggle_left.setToolTip('显示左侧视频列表')
+            self.btn_toggle_left.setToolTip('显示视频列表')
         self._left_anim.start()
 
     def closeEvent(self, e):
