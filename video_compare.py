@@ -27,7 +27,7 @@ from PySide6.QtCore import (Qt, QTimer, QElapsedTimer, Signal, QObject, QRectF,
                             QMimeData, QPropertyAnimation, QEasingCurve,
                             Property)
 from PySide6.QtGui import (QImage, QPainter, QColor, QFont, QFontMetrics,
-                           QKeySequence, QShortcut, QPalette, QPixmap, QIcon,
+                           QPen, QKeySequence, QShortcut, QPalette, QPixmap, QIcon,
                            QCursor, QDrag, QPainterPath)
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QGridLayout, QVBoxLayout, QHBoxLayout,
@@ -44,7 +44,7 @@ if _THEME_PARENT not in sys.path:
 from ui_theme import ThemeController, build_qss, load_theme, transport_icon, get_colors
 
 APP_NAME = "视频对比工具"
-APP_VERSION = "1.0.0.3"     # 重大更新后由用户指定升级
+APP_VERSION = "1.0.0.4"     # 重大更新后由用户指定升级
 MAX_PANES = 9
 LOW_MEM_THRESHOLD_MB = 500   # 系统可用内存低于此值时新分屏暂不自动加载(等用户强行加载)
 FRAME_CACHE = 3          # 每路帧缓存上限(播放时解码线程领先上限)
@@ -61,6 +61,35 @@ HW_BACKENDS_ALL = ('cuda', 'qsv', 'amf', 'd3d11va', 'dxva2', 'd3d12va')
 # 后端 -> 标题徽章显示名 (cuda 是 NVIDIA 的 NVDEC 引擎)
 HW_LABEL = {'cuda': 'NVDEC', 'qsv': 'QSV', 'amf': 'AMF',
             'd3d11va': 'D3D11VA', 'dxva2': 'DXVA2', 'd3d12va': 'D3D12VA'}
+# 编码器名称 -> 标题显示名 (其余直接大写, 如 AV1 / VP9 / MPEG4)
+CODEC_LABEL = {'h264': 'H264', 'avc1': 'H264', 'hevc': 'HEVC', 'h265': 'HEVC',
+               'mpeg2video': 'MPEG2', 'mpeg4': 'MPEG4', 'vc1': 'VC1',
+               'prores': 'ProRes', 'dnxhd': 'DNxHD', 'av1': 'AV1'}
+
+
+def fmt_bitrate(kbps):
+    """码率(kbps) -> 标题显示文案: 1000 以上用 Mbps。"""
+    if not kbps or kbps <= 0:
+        return ''
+    if kbps >= 1000:
+        s = '%.1f' % (kbps / 1000.0)
+        if s.endswith('.0'):
+            s = s[:-2]
+        return s + ' Mbps'
+    return '%d kbps' % int(kbps)
+
+
+def meta_title_info(meta):
+    """分屏标题信息: 分辨率/帧率 + 编码格式 + 文件码率 (HEVC/H264 等)。"""
+    if not meta:
+        return ''
+    parts = ['%dx%d %.2ffps' % (meta['width'], meta['height'], meta['fps'])]
+    if meta.get('codec'):
+        parts.append(str(meta['codec']))
+    br = fmt_bitrate(meta.get('bitrate'))
+    if br:
+        parts.append(br)
+    return '  '.join(parts)
 
 # 模块级硬解后端探测缓存: 首次使用时逐个构造 hwdevice, 成功的后端记下,
 # 后续所有解码线程直接复用探测结果, 避免每路视频重复构造 hwdevice
@@ -383,7 +412,7 @@ _HELP_HTML = _HELP_STYLE + '''
 <li><b>添加视频</b>：点「打开视频」按钮，或直接把视频文件 / 文件夹拖进窗口（记住上次打开的目录）。</li>
 <li><b>切换分屏</b>：勾选左侧列表实时切换分屏，最多 9 路（3×3）；添加后自动勾选前两个直接进入对比。</li>
 <li><b>同步播放</b>：所有分屏帧级时间戳对齐，解码慢时自动等最慢一路，同步优先于实时。</li>
-<li><b>帧进 / 帧退</b>：← / → 快捷键或工具栏 ⟲⟳ 按钮；所有分屏等全部解码到齐后一次性同帧切换（单击分屏画面不再步进，避免误触）。</li>
+<li><b>帧进 / 帧退</b>：← / → 快捷键或工具栏 ⟲⟳ 按钮，所有分屏等全部解码到齐后一次性同帧切换（单击分屏画面不再步进，避免误触）。<b>单分屏步进</b>：暂停时每个分屏右上角还有「⏮ / ⏭」两个小按钮，只让<b>该分屏</b>前进 / 后退一帧，其余分屏画面保持不动 —— 用于多路视频帧时间不完全对齐时手动逐帧对齐（播放中按钮自动隐藏）。</li>
 <li><b>进度条</b>：拖动 / 点击后所有分屏跳到同一时间点；鼠标悬浮显示该位置的时间点，并提示当前可用的入/出点操作。</li>
 <li><b>片段循环对比</b>：进度条上<b>右键</b>设<b>入点</b>（橙线），再移位置<b>右键</b>设<b>出点</b>（蓝线），播放自动在两点间循环，便于反复对比某一段；已设满时再次右键=清除并重设。左键按住竖线可拖动微调位置；鼠标悬浮到竖线上，顶部出现 ✕ 操作条，点击可单独删除入点 / 出点或全部删除。全屏进度条同样支持。</li>
 <li><b>全屏控制条</b>：全屏模式下鼠标移到屏幕底部浮现播放 / 暂停与进度条，支持拖动 seek，移开后自动隐藏。</li>
@@ -392,7 +421,8 @@ _HELP_HTML = _HELP_STYLE + '''
 <li><b>缩放平移</b>：滚轮以鼠标为中心缩放，拖拽平移，所有分屏显示同一区域；双击在 适配 / 100% 间切换。</li>
 <li><b>跨屏准星</b>：鼠标所在分屏的内容位置，在其他分屏的相同内容点显示橙色定位准星（圆圈+十字），方便对齐比较。</li>
 <li><b>缩放徽章</b>：每个分屏右下角显示相对该路视频原生像素的缩放比例。</li>
-<li><b>实时帧率 / 码率</b>：播放中每个分屏右上角显示实测显示帧率（绿色 fps）与实时码率（青色 kbps 徽章），按最近 1 秒视频时间内的 packet 字节数统计、每秒更新一次，暂停/帧进时隐藏。</li>
+<li><b>分屏标题信息</b>：每个分屏左上角标题条依次显示 文件名、分辨率与帧率、编码格式（HEVC / H264 / AV1 等）、文件平均码率（如 12.5 Mbps），后面是当前解码方式（绿色=硬解，灰色 CPU=软解）。</li>
+<li><b>实时帧率 / 码率</b>：播放中每个分屏右上角显示实测显示帧率（绿色 fps）与实时码率（青色 kbps 徽章），按最近 1 秒视频时间内的 packet 字节数统计、每秒更新一次，暂停/帧进时隐藏（暂停时该位置改为单分屏帧退/帧进按钮）。</li>
 <li><b>主观打分（仅暂停时）</b>：暂停后点工具栏 ★ 按钮，用内置 PRAP 模型给各分屏当前画面打分，六维分数显示在分屏左下角；播放中 ★ 按钮禁用（解码+推理并发太耗性能），暂停即自动重算（详见下方「主观打分」章节）。</li>
 <li><b>多分辨率归一</b>：分辨率不同的视频自动以最高分辨率为基准归一，画面内容区域一致。</li>
 <li><b>内存保护</b>：系统可用内存低于 500MB 时，新勾选的分屏暂不自动解码，分屏内显示提示和「强行加载」按钮，由用户决定是否加载（加载后可能卡顿）。</li>
@@ -405,7 +435,7 @@ _HELP_HTML = _HELP_STYLE + '''
 <li><b>是什么</b>：工具栏星形 ★ 按钮调用内置 PRAP 打分模型（与图片文件夹对比工具同一个 <code>prap-v3-fp32.onnx</code>，口径一致、分数可直接对比），对每个分屏<b>当前暂停画面</b>计算六个维度的画质分数：<b>preBlur（前段模糊）/ noise（噪声）/ details（细节）/ halo（光晕）/ blur（模糊）/ compression（压缩损伤）</b>。分数表画在各分屏<b>左下角</b>（两行：上行维度名、下行数值，半透明黑底），多路超分 / 压缩结果谁好谁差一眼可见。</li>
 <li><b>仅暂停状态可用</b>：播放中 ★ 按钮自动置灰禁用——多路视频播放本身要解 4K 帧，再叠加多路模型推理会严重抢占 CPU、把播放拖卡，所以播放中不调用打分。需要打分请先暂停（空格 / ‖ 按钮）。</li>
 <li><b>操作</b>：暂停后点 ★（按钮高亮为蓝色），各分屏左下角先显示「正在计算主观打分…」，算完自动替换为六维分数表；再次点 ★ 取消高亮即关闭打分并清除所有分数。</li>
-<li><b>逐帧打分</b>：打分开启期间，暂停下按 ← / → 帧进帧退、拖进度条、点击跳转后，画面一变旧分数自动清除并对新画面重新打分；同一帧的结果会缓存（来回切回已算过的帧秒显，不重复计算）。</li>
+<li><b>逐帧打分</b>：打分开启期间，暂停下按 ← / → 帧进帧退、点分屏右上角单帧按钮、拖进度条、点击跳转后，画面一变旧分数自动清除并对新画面重新打分；同一帧的结果会缓存（来回切回已算过的帧秒显，不重复计算）。</li>
 <li><b>自动跟随暂停</b>：打分开启时从暂停点继续播放，分数自动隐藏、按钮置灰；再次暂停后自动对新画面重新打分，无需再点按钮。</li>
 <li><b>AB 分割模式</b>：两路分割视图下 A / B 两侧分别打分，分数表显示在各自底角（缩放徽章上方一行），与分屏模式口径相同。</li>
 <li><b>性能与精度</b>：CPU 推理，限用系统一半线程 + 低优先级 + 一次只算一路（逐帧串行排队），后台线程执行，打分期间界面缩放 / 平移仍可操作；≤4K（3840×2160）整帧全分辨率推理，超过 4K 自动按 4K 分块逐块推理取平均（不降采样，避免分数失真）。实测 4K 单帧约 1~2 秒、1080p 约 0.2 秒，多路 4K 会依次排队出分，先算完的分屏先显示。</li>
@@ -506,6 +536,33 @@ def open_video_meta(path):
     h = st.codec_context.height
     if rotation in (90, 270):       # 90/270 时显示宽高互换
         w, h = h, w
+    # 编码格式: h264 / hevc / av1 / vp9 ... 统一映射为简洁显示名
+    codec = ''
+    try:
+        cname = (st.codec_context.name or '').strip().lower()
+        codec = CODEC_LABEL.get(cname, cname.upper())
+    except Exception:
+        codec = ''
+    # 文件平均码率(kbps): 优先视频流码率, 其次容器码率, 最后按文件大小/时长估算
+    bitrate = None
+    try:
+        if st.bit_rate:
+            bitrate = int(st.bit_rate) // 1000
+    except Exception:
+        bitrate = None
+    if not bitrate:
+        try:
+            if ctn.bit_rate:
+                bitrate = int(ctn.bit_rate) // 1000
+        except Exception:
+            bitrate = None
+    if not bitrate and dur and dur > 0:
+        try:
+            bitrate = int(os.path.getsize(path) * 8.0 / dur / 1000.0)
+        except Exception:
+            bitrate = None
+    if bitrate is not None and bitrate <= 0:
+        bitrate = None
     meta = {
         "path": str(path),
         "name": Path(path).name,
@@ -516,6 +573,8 @@ def open_video_meta(path):
         "time_base": float(st.time_base),
         "start_time": start,        # 流起始时间(秒), 帧时间戳按此归一化
         "rotation": rotation,       # 逆时针度数(0/90/180/270), 显示前旋转
+        "codec": codec,             # 编码格式显示名, 如 HEVC / H264 / AV1
+        "bitrate": bitrate,         # 文件平均码率(kbps, 整数) 或 None
     }
     return meta
 
@@ -546,6 +605,11 @@ class VideoSource(QObject):
         self.mode = "idle"               # idle / seeking / playing / eof
         self._can_resume = False         # 解码线程是否停留在播放现场(可暂停续播)
         self._parked = False             # 解码线程是否正停车等 resume/play/seek
+        self._play_end_reason = "eof"    # _play_from 退出原因: eof/seek/stop
+        # UI 期望的播放状态 (request_play/resume=True, request_seek/pause=False):
+        # 队列中可能残留先前的 seek/play 命令, 解码线程处理到 play 命令时
+        # 以该标记为准, 避免旧命令覆盖更新的暂停/请求。
+        self._want_play = False
         self._decoded_pts = None         # 最新解码到的 pts (线程写, UI 读)
         # 实时码率: 解码线程记录每个 packet 的 (归一化 pts, size), UI 按
         # 播放头位置取最近 1 秒视频时间内的字节和换算 kbps。按 PTS 而非
@@ -560,12 +624,14 @@ class VideoSource(QObject):
 
     # ---------- UI 调用的接口 ----------
     def request_seek(self, t, gen=None):
+        self._want_play = False
         self.mode = "seeking"
         self._clear_frames()
         self._clear_bitrate()
         self._cmd.put(("seek", (float(t), gen)))
 
     def request_play(self, t):
+        self._want_play = True
         self.mode = "playing"
         self._decoded_pts = float(t)     # 播放起点, 防止时钟领跑
         self._clear_bitrate()
@@ -582,11 +648,13 @@ class VideoSource(QObject):
         """
         if not self._can_resume or self.mode != "idle":
             return False
+        self._want_play = True
         self.mode = "playing"
         self._cmd.put(("resume", float(t)))
         return True
 
     def stop(self):
+        self._want_play = False
         self.mode = "idle"   # 打断播放/背压循环, 保证线程能取到 stop 命令
         self._cmd.put(("stop", None))
 
@@ -700,6 +768,11 @@ class VideoSource(QObject):
                         self._do_seek_cmd(ctn, st, tb, arg)
                     elif kind == "play":
                         self._do_play_cmd(ctn, st, tb, arg)
+                    elif kind == "resume":
+                        # 续播请求与 seek 完成竞态时(UI 看到刚 idle 就 resume),
+                        # 线程已退回命令循环: 按普通播放处理, 不能丢弃否则卡住
+                        if self._want_play:
+                            self._do_play_cmd(ctn, st, tb, arg)
                 except Exception as e:
                     # 解码阶段异常兜底 (探测只是弱探测: 硬解容器可能打开成功
                     # 但实际解码不支持该编码/规格, PyAV 在 decode 时抛错)。
@@ -786,13 +859,20 @@ class VideoSource(QObject):
         _can_resume 在 _play_from 整个生命周期(含暂停停车)内为 True,
         退出(seek/EOF/停止/换片)后立刻清掉, UI 据此决定能否原地续播。
         """
+        if self._want_play:
+            # 队列中可能有更早的 seek 把 mode 改成 idle, 只要 UI 最新意图
+            # 仍是播放(未被 pause 覆盖), 就恢复到 playing 正常起播
+            self.mode = "playing"
         self._can_resume = True
+        self._play_end_reason = "eof"
         try:
             self._play_from(ctn, st, tb, arg)
         finally:
             self._can_resume = False
             self._parked = False
-        if self.mode == "playing":
+        # 只有真正解码到 EOF 才置 eof; 因 seek/stop 退出时(尤其 seek 期间
+        # 又收到新的 play 请求, mode 仍为 playing)不能误判 EOF 吞掉播放
+        if self.mode == "playing" and self._play_end_reason == "eof":
             self.mode = "eof"
             self.statusChanged.emit(self.idx, "eof")
 
@@ -885,12 +965,19 @@ class VideoSource(QObject):
                     if action == "resume":
                         continue          # 原地续播: 用同一个 demux 接着解
                     if action == "seek":
+                        # 离开停车现场: 立即清除可续播标记, 避免 UI 在 seek
+                        # 刚完成时误判可续播发起 resume 而落空
+                        self._can_resume = False
+                        self._play_end_reason = "seek"
                         self._do_seek_in_play(ctn, st, tb, arg)
                         return
                     if action == "play":
+                        self.mode = "playing" if self._want_play else "idle"
                         t = arg
                         restart = True
                         break
+                    self._can_resume = False
+                    self._play_end_reason = "stop"
                     return                # stop
                 try:
                     kind, arg = self._cmd.get_nowait()
@@ -898,8 +985,12 @@ class VideoSource(QObject):
                     kind = None
                 if kind == "stop":
                     self.mode = "idle"
+                    self._can_resume = False
+                    self._play_end_reason = "stop"
                     return
                 if kind == "seek":
+                    self._can_resume = False
+                    self._play_end_reason = "seek"
                     self._do_seek_in_play(ctn, st, tb, arg)
                     return
                 if kind == "play":
@@ -957,6 +1048,8 @@ class VideoSource(QObject):
                     self.mode = "idle"
                     return "stop", None
                 if kind == "resume":
+                    if not self._want_play:
+                        continue          # pause 已覆盖: 丢弃过期续播
                     self.mode = "playing"
                     return "resume", arg
                 if kind == "play":
@@ -1189,7 +1282,12 @@ class VideoPane(QWidget):
         self.idx = idx
         self.vs = view_state
         self.vs.watchers.append(self)
-        self._step_cb = step_cb          # step_cb(+1/-1) (仅工具栏/方向键使用)
+        self._step_cb = step_cb          # step_cb(direction, pane) 单屏/全局帧步进
+        self._step_hover = 0             # 本分屏帧步进按钮悬浮态: -1 / 0 / +1
+        self._step_icons = {
+            -1: transport_icon('prev', '#e8ecf2').pixmap(20, 20),
+            1: transport_icon('next', '#e8ecf2').pixmap(20, 20),
+        }
         self._hover_ref = None           # 其他分屏广播来的准星位置 (虚拟坐标)
         self.source = None
         self.meta = None
@@ -1279,6 +1377,7 @@ class VideoPane(QWidget):
         self._disp = None
         self._pm = None
         self._pm_pts = None
+        self._step_hover = 0
         self._load_t0 = time.monotonic()   # 看门狗: 无画面超时检测起点
         self.update()
 
@@ -1296,6 +1395,7 @@ class VideoPane(QWidget):
         self._prap_key = None
         self._deferred_meta = None
         self._lowmem_msg = ""
+        self._step_hover = 0
         self._load_btn.setVisible(False)
         self.update()
 
@@ -1430,7 +1530,65 @@ class VideoPane(QWidget):
         self.vs.cy = iy - (my - self.height() / 2.0) / new_zoom
         self.vs.notify()
 
+    # ---------- 分屏内单帧步进按钮 (暂停态右上角, 仅作用于本分屏) ----------
+    STEP_BTN_W = 26
+    STEP_BTN_H = 20
+    STEP_BTN_GAP = 4
+    STEP_BTN_MARGIN = 6
+
+    def _step_btn_rects(self):
+        """返回 (帧退按钮矩形, 帧进按钮矩形); 播放中/无画面/分屏过小时返回 None。"""
+        if self.source is None or self._disp is None:
+            return None
+        if getattr(self.window(), "playing", False):
+            return None
+        if self.width() < 96 or self.height() < 48:
+            return None
+        x2 = self.width() - self.STEP_BTN_MARGIN - self.STEP_BTN_W
+        x1 = x2 - self.STEP_BTN_GAP - self.STEP_BTN_W
+        y = 2
+        return (QRect(x1, y, self.STEP_BTN_W, self.STEP_BTN_H),
+                QRect(x2, y, self.STEP_BTN_W, self.STEP_BTN_H))
+
+    def step_btn_rect(self, direction):
+        """供测试/外部获取某一方向按钮矩形 (-1 帧退 / +1 帧进)。"""
+        rects = self._step_btn_rects()
+        if not rects:
+            return QRect()
+        return rects[0] if direction < 0 else rects[1]
+
+    def _step_btn_hit(self, pos):
+        rects = self._step_btn_rects()
+        if not rects:
+            return None
+        p = pos.toPoint() if hasattr(pos, "toPoint") else pos
+        if rects[0].contains(p):
+            return -1
+        if rects[1].contains(p):
+            return 1
+        return None
+
+    def _update_step_hover(self, pos):
+        hit = self._step_btn_hit(pos) if self._disp is not None else None
+        hit = hit or 0
+        if hit != self._step_hover:
+            self._step_hover = hit
+            rects = self._step_btn_rects()
+            if rects:
+                self.update(rects[0].united(rects[1]))
+            self.setCursor(Qt.PointingHandCursor if hit else Qt.ArrowCursor)
+
     def mousePressEvent(self, ev):
+        if ev.button() == Qt.LeftButton:
+            hit = self._step_btn_hit(ev.position())
+            if hit is not None:
+                # 单分屏帧步进按钮: 消费点击, 不触发拖拽/平移
+                self._press_pos = None
+                self._pan_from = None
+                self._press_button = None
+                self._moved = False
+                self._step_cb(hit, self)
+                return
         self._press_pos = ev.position()
         self._press_button = ev.button()
         self._moved = False
@@ -1441,6 +1599,7 @@ class VideoPane(QWidget):
 
     def mouseMoveEvent(self, ev):
         self._hover_title_tooltip(ev.position())
+        self._update_step_hover(ev.position())
         # 广播鼠标所在虚拟坐标, 其他分屏在相同内容点画准星
         ref = self._pos_to_ref(ev.position())
         if ref is not None:
@@ -1466,14 +1625,17 @@ class VideoPane(QWidget):
         if self.meta is None:
             return False
         name = self.meta["name"]
-        info = ("%dx%d %.2ffps" % (self.meta["width"], self.meta["height"],
-                                   self.meta["fps"])) if self.meta else ""
+        info = meta_title_info(self.meta)
         f = QFont(); f.setPointSize(9)
         tw = QFontMetrics(f).horizontalAdvance("%s  %s" % (name, info)) + 12
         return pos.y() <= 24 and pos.x() <= tw
 
     def _hover_title_tooltip(self, pos):
-        tip = self.meta["path"] if (self._title_hit(pos) and self.meta) else ""
+        hit = self._step_btn_hit(pos)
+        if hit is not None:
+            tip = '仅本分屏后退一帧' if hit < 0 else '仅本分屏前进一帧'
+        else:
+            tip = self.meta["path"] if (self._title_hit(pos) and self.meta) else ""
         if self.toolTip() != tip:
             self.setToolTip(tip)
             if not tip:
@@ -1552,6 +1714,12 @@ class VideoPane(QWidget):
         if self.toolTip():
             self.setToolTip("")
             QToolTip.hideText()
+        if self._step_hover:
+            self._step_hover = 0
+            rects = self._step_btn_rects()
+            if rects:
+                self.update(rects[0].united(rects[1]))
+            self.setCursor(Qt.ArrowCursor)
         self.hoverMoved.emit(None)      # 鼠标离开分屏, 清除所有准星
 
     def mouseReleaseEvent(self, ev):
@@ -1637,18 +1805,26 @@ class VideoPane(QWidget):
             p.drawPixmap(QRectF(tx0, ty0, tx1 - tx0, ty1 - ty0), pm,
                          QRectF((tx0 - x) / k, (ty0 - y) / k,
                                 (tx1 - tx0) / k, (ty1 - ty0) / k))
-        # 标题条: 名称 + 分辨率帧率 + 解码后端徽章(绿色=硬解, 灰=软解)
+        # 标题条: 名称 + 分辨率帧率 + 编码格式/文件码率 + 解码后端徽章(绿色=硬解, 灰=软解)
         name = self.meta["name"] if self.meta else ""
-        info = ("%dx%d %.2ffps" % (self.meta["width"], self.meta["height"],
-                                   self.meta["fps"])) if self.meta else ""
+        info = meta_title_info(self.meta)
         hw_label = (HW_LABEL.get(self._hw_backend, str(self._hw_backend).upper())
                     if self._hw_backend else 'CPU')
         hw_txt = "  ·  %s" % hw_label
-        base_txt = "%s  %s" % (name, info)
         p.fillRect(0, 0, self.width(), 24, QColor(0, 0, 0, 150))
         f = QFont(); f.setPointSize(9)
         p.setFont(f)
         fm_t = QFontMetrics(f)
+        # 暂停态右上角要给单分屏帧步进按钮让位; 名称过长时省略中间, 保证
+        # 后面的编码格式/码率/解码方式始终可见
+        rects = self._step_btn_rects()
+        right_edge = (rects[0].left() - 6) if rects else (self.width() - 8)
+        avail = max(0, right_edge - 8)
+        name_avail = avail - fm_t.horizontalAdvance(
+            "  %s%s" % (info, hw_txt))
+        if name_avail > 36 and fm_t.horizontalAdvance(name) > name_avail:
+            name = fm_t.elidedText(name, Qt.ElideMiddle, int(name_avail))
+        base_txt = "%s  %s" % (name, info)
         p.setPen(QColor(240, 240, 240))
         p.drawText(8, 16, base_txt)
         if hw_txt:
@@ -1698,8 +1874,27 @@ class VideoPane(QWidget):
             p.setPen(QColor(120, 190, 255))
             p.setFont(f2)
             p.drawText(bx + 6, by + 14, txt)
+        self._draw_step_buttons(p)
         self._draw_prap_overlay(p)
         self._draw_hover_marker(p)
+
+    def _draw_step_buttons(self, p):
+        """暂停态右上角: 单分屏帧退 / 帧进两个小按钮 (播放中不显示)。"""
+        rects = self._step_btn_rects()
+        if not rects:
+            return
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing, True)
+        for direction, rect in zip((-1, 1), rects):
+            hovered = (self._step_hover == direction)
+            p.setPen(QPen(QColor(255, 255, 255, 140 if hovered else 70), 1))
+            p.setBrush(QColor(52, 108, 190, 235) if hovered
+                       else QColor(0, 0, 0, 165))
+            p.drawRoundedRect(QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5), 4, 4)
+            ic = self._step_icons.get(direction)
+            if ic is not None:
+                p.drawPixmap(QRect(rect.x() + 5, rect.y() + 2, 16, 16), ic)
+        p.restore()
 
     def _draw_prap_overlay(self, p):
         """主观打分: 左下角显示六维分数表 / 计算中提示 (仅暂停态有内容)。"""
@@ -1818,8 +2013,7 @@ class WipePane(QWidget):
         for pt, align_left in ((self.pa, True), (self.pb, False)):
             meta = pt.meta
             name = meta["name"] if meta else ""
-            info = ("%dx%d %.2ffps" % (meta["width"], meta["height"],
-                                       meta["fps"])) if meta else ""
+            info = meta_title_info(meta)
             hw_label = (HW_LABEL.get(pt._hw_backend,
                                      str(pt._hw_backend).upper())
                         if pt._hw_backend else 'CPU')
@@ -1960,7 +2154,7 @@ class WipePane(QWidget):
             # 左半区匹配 A 标题、右半区匹配 B 标题, 避免长文件名横跨中线时误判
             pt = self.pa if pos.x() < W / 2.0 else self.pb
             if pt.meta is not None:
-                info = "%dx%d %.2ffps" % (pt.meta["width"], pt.meta["height"], pt.meta["fps"])
+                info = meta_title_info(pt.meta)
                 tw = fm.horizontalAdvance("%s  %s" % (pt.meta["name"], info)) + 12
                 if pos.x() <= tw or pos.x() >= W - tw:
                     tip = pt.meta["path"]
@@ -3316,7 +3510,9 @@ class CompareWindow(QMainWindow):
                 self._finish_start_barrier()
             return
         if self._barrier_pending is not None and idx in self._barrier_pending:
-            if gen is None or gen == self._barrier_gen:
+            # 必须严格匹配本次 seek 的代数: 极短 play->pause->seek 时,
+            # 播放起点的旧首帧(gen=None)可能晚到, 不能让它提前满足新栅栏
+            if gen is not None and gen == self._barrier_gen:
                 self._barrier_pending.discard(idx)
                 if not self._barrier_pending:
                     self._flush_display()
@@ -3507,6 +3703,15 @@ class CompareWindow(QMainWindow):
         self._play_pending = True
         self._seek_tip_t0 = time.monotonic()
         self._play_tip_timer.start()
+        self._repaint_panes_step_hot()   # 右上角单分屏步进按钮在播放中隐藏
+
+    def _repaint_panes_step_hot(self):
+        """播放状态变化后重绘可见分屏, 刷新右上角单分屏步进按钮显隐。"""
+        if self._wipe_pane is not None:
+            self._wipe_pane.update()
+        for p, _m in self._active_panes():
+            if getattr(p, "isVisible", lambda: True)() and hasattr(p, "update"):
+                p.update()
 
     def pause(self):
         if not self.playing:
@@ -3520,10 +3725,12 @@ class CompareWindow(QMainWindow):
         for p, m in self._active_panes():
             p._play_t0 = None
             p.source.mode = "idle"
+            p.source._want_play = False
         self._play_pending = False
         self._play_tip_timer.stop()
         if self._seek_tip.isVisible() and self._seek_tip_kind == 'play':
             self._hide_seek_tip()
+        self._repaint_panes_step_hot()   # 暂停后显示单分屏帧进/帧退按钮
         # 暂停后可打分: 按钮恢复; 打分模式开着则自动对当前帧补打 (延后到
         # 本轮事件结束, 若紧接着是 seek/步进由栅栏完成后的刷新统一处理)
         self.btn_score.setEnabled(True)
@@ -3822,11 +4029,14 @@ class CompareWindow(QMainWindow):
         self._seek_tip_t0 = time.monotonic()
         self._seek_tip_timer.start(300)
 
-    def step(self, direction):
+    def step(self, direction, pane=None):
         """帧步进: 各路从自己的当前基准帧出发前进/后退一帧。
 
+        pane 指定时(分屏内帧进/帧退按钮): 只步进该分屏, 其余分屏画面与
+        解码现场保持不动, 用于多路帧时间不完全对齐时手动对齐; pane=None
+        时(工具栏按钮 / ← → 快捷键)所有分屏同步步进。
         多路视频的帧时间网格有微偏移(起播时间/封装不同), 若按统一时钟
-        步进, 有的路恰好落在"无新帧"区间 -> 右键帧进时部分分屏不动。
+        步进, 有的路恰好落在"无新帧"区间 -> 帧进时部分分屏不动。
         以各路自身基准 +1/-1 帧, 每路必然命中相邻帧。
         基准选择: 该路 seek 请求尚在解码中(栅栏激活)时用最近请求的
         目标帧, 否则用当前显示帧 —— 连续快速点击时每次都从上一次
@@ -3835,6 +4045,10 @@ class CompareWindow(QMainWindow):
         actives = self._active_panes()
         if not actives:
             return
+        if pane is not None:
+            actives = [(p, m) for p, m in actives if p is pane]
+            if not actives:
+                return
         self.pause()
         targets = {}
         for p, m in actives:
