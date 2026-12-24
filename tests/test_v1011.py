@@ -30,37 +30,41 @@ def main():
         assert banned not in html, '帮助不应出现: ' + banned
     print('1. 帮助左列无底色块 + 五项维度取值/含义说明 OK')
 
-    # ---- 2. 打分模型: 只有加密 .dat, 没有明文 .onnx; 解密后内容完整 ----
+    # ---- 2. 打分模型: 只有加密资源文件, 没有明文 .onnx; 解密后内容完整 ----
     mp = vc.prap_model_path()
-    assert mp is not None and mp.name == 'prap-v3-fp32.dat', mp
+    assert mp is not None and mp.name == vc.PRAP_MODEL_NAME, mp
+    for hint in ('prap', 'onnx', 'fp32', 'model', 'score', 'v3'):
+        assert hint not in mp.name.lower(), '资源文件名泄露出用途: ' + mp.name
     assert not (vc.Path(ROOT) / 'prap-v3-fp32.onnx').exists(), '仓库根目录不应再放明文模型'
     assert not (mp.parent / 'prap-v3-fp32.onnx').exists(), '模型目录不应有明文 onnx'
     raw = mp.read_bytes()
-    assert raw[:4] == vc._PRAP_MAGIC == b'VCX1'
+    assert raw[:4] == vc._PRAP_MAGIC and vc._PRAP_MAGIC != b'VCX1'
     assert b'ONNX' not in raw[:256] and b'onnx' not in raw[:256].lower()
     dec = vc._load_prap_model(mp)
     assert dec[:1] == b'\x08' and len(dec) > 1000000, (dec[:8], len(dec))
     # 重新打包 (与 pack_prap_model 一致) 应得到相同密文
     tmpd = tempfile.mkdtemp(prefix='vc_enc_')
-    src = os.path.join(tmpd, 'plain.onnx')
+    src = os.path.join(tmpd, 'plain.bin')
     with open(src, 'wb') as f:
         f.write(dec)
-    out = vc.pack_prap_model(src, os.path.join(tmpd, 'repacked.dat'))
+    out = vc.pack_prap_model(src, os.path.join(tmpd, 'repacked.bin'))
     with open(out, 'rb') as f:
         assert f.read() == raw, '加密打包不可重现'
-    print('2. 打分模型已加密为 .dat, 无明文 onnx, 解密/重打包一致 OK')
+    print('2. 打分模型已加密为随机名资源文件, 无明文 onnx, 解密/重打包一致 OK')
 
-    # ---- 3. 安装器: 升级时清理旧版残留明文模型 ----
+    # ---- 3. 安装器: 升级时清理旧版残留明文模型与旧命名加密模型 ----
     with open(vc.resource_path('installer.py') if os.path.exists(
             vc.resource_path('installer.py')) else
             os.path.join(ROOT, 'installer.py'), encoding='utf-8') as f:
         ins = f.read()
     assert "'prap-v3-fp32.onnx'" in ins and 'legacy.unlink()' in ins, \
         '安装器应清理旧版明文模型'
+    assert "'prap-v3-fp32.dat'" in ins, '安装器应同时清理旧命名的加密模型'
     with open(os.path.join(ROOT, '视频对比工具.spec'), encoding='utf-8') as f:
         spec = f.read()
-    assert "('prap-v3-fp32.dat', '.')" in spec and 'prap-v3-fp32.onnx' not in spec
-    print('3. 安装器清理旧明文模型 + spec 只打包 .dat OK')
+    assert ("('%s', '.')" % vc.PRAP_MODEL_NAME) in spec and 'prap-v3-fp32.onnx' not in spec
+    assert 'prap-v3-fp32.dat' not in spec
+    print('3. 安装器清理旧明文/旧命名模型 + spec 只打包新资源文件 OK')
     print('ALL PASS')
 
 

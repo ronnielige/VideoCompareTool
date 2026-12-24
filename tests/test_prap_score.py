@@ -89,11 +89,13 @@ def main():
         vc.prap_check_error = orig_check
         QMessageBox.warning = orig_warn
     assert vc.prap_check_error() is None, '本机应可加载模型'
-    # 模型文件必须为加密打包的 .dat, 明文 onnx 不随程序分发
+    # 模型文件必须为加密打包的资源文件, 明文 onnx 不随程序分发, 文件名不含可识别线索
     mp = vc.prap_model_path()
-    assert mp is not None and mp.suffix == '.dat' and mp.name == 'prap-v3-fp32.dat', mp
+    assert mp is not None and mp.suffix == '.bin' and mp.name == vc.PRAP_MODEL_NAME, mp
+    for hint in ('prap', 'onnx', 'fp32', 'model', 'score'):
+        assert hint not in mp.name.lower(), '资源文件名泄露线索: ' + mp.name
     raw = mp.read_bytes()
-    assert raw[:4] == b'VCX1' and b'onnx' not in raw[:64].lower()
+    assert raw[:4] == vc._PRAP_MAGIC and b'onnx' not in raw[:64].lower()
     dec = vc._load_prap_model(mp)
     assert dec[:8] == b'\x08\x06\x12\x00' or dec[:1] == b'\x08', dec[:8]
     assert len(dec) > 1000000

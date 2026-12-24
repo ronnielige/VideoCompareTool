@@ -47,7 +47,7 @@ from ui_theme import (ThemeController, build_qss, load_theme, transport_icon,
                       get_colors, apply_titlebar_theme)
 
 APP_NAME = "视频对比工具"
-APP_VERSION = "1.0.0.11"     # 重大更新后由用户指定升级
+APP_VERSION = "1.0.0.12"     # 重大更新后由用户指定升级
 MAX_PANES = 9
 LOW_MEM_THRESHOLD_MB = 500   # 系统可用内存低于此值时新分屏暂不自动加载(等用户强行加载)
 FRAME_CACHE = 3          # 每路帧缓存上限(播放时解码线程领先上限)
@@ -171,7 +171,7 @@ def system_free_mem_mb():
 
 
 # ------------------------------------------------------------ 主观打分 (PRAP 模型)
-# Topaz prap-3 auto-params 网络 (prap-v3-fp32.onnx), 与图片对比工具同模型/同口径:
+# Topaz prap-3 auto-params 网络, 与图片对比工具同模型/同口径:
 #   输入 auto6params/input:0, NHWC [1,H,W,6] (两帧 RGB 拼接; 满帧同帧重复两遍)
 #   输出 [1,6]: 第 1 项不显示, 其余五项为 噪声/细节/光晕/模糊/压缩 (0..1)
 # 视频工具只在暂停状态调用 (播放中多路解码 + 推理同时跑会严重争抢 CPU)。
@@ -179,10 +179,11 @@ PRAP_DIMS = ['noise', 'details', 'halo', 'blur', 'compression']
 PRAP_LABELS = {'noise': '噪声', 'details': '细节', 'halo': '光晕',
                'blur': '模糊', 'compression': '压缩'}
 PRAP_INPUT_NAME = 'auto6params/input:0'
-# 打分模型不以原始 onnx 明文随安装包分发: 打包为压缩 + 流加密的 .dat,
-# 加载时在内存解密后直接交给 onnxruntime (磁盘上全程没有明文模型文件)。
-PRAP_MODEL_NAME = 'prap-v3-fp32.dat'
-_PRAP_MAGIC = b'VCX1'
+# 打分模型不以原始 onnx 明文随安装包分发: 压缩 + 流加密后存为看不出用途的
+# 随机名资源文件 (.bin), 加载时在内存解密后直接交给 onnxruntime
+# (磁盘上全程没有明文模型, 也没有 prap/onnx/fp32 之类可识别的文件名)。
+PRAP_MODEL_NAME = 'res_6a1f8c3d.bin'
+_PRAP_MAGIC = b'\x93\x4e\xc2\x7b'
 _PRAP_KEY = bytes.fromhex('b2881e9330c276d01f626308fafe9205') + bytes.fromhex('9bab1efafc3d778690603f022894ef8f')
 PRAP_4K_W = 3840        # ≤4K 整帧一次推理; 更大按 4K 分块逐块推理取平均
 PRAP_4K_H = 2160
@@ -211,7 +212,7 @@ def _prap_xor(data):
 
 
 def pack_prap_model(src_path, dst_path=None):
-    """维护用: 把明文打分模型压缩加密写成 .dat (与 _load_prap_model 互逆)。"""
+    """维护用: 把明文打分模型压缩加密写成资源文件 (与 _load_prap_model 互逆)。"""
     raw = Path(src_path).read_bytes()
     blob = _PRAP_MAGIC + _prap_xor(zlib.compress(raw, 6))
     dst = Path(dst_path) if dst_path else Path(__file__).parent / PRAP_MODEL_NAME
@@ -3333,17 +3334,7 @@ class CompareWindow(QMainWindow):
         self.b_help = b_help
         b_help.clicked.connect(lambda: show_help_dialog(self))
         tool.addWidget(b_help)
-        # 关于按钮: 打开帮助的「关于」页 (版本 + 联系人)
-        self.btn_about = QPushButton()
-        self.btn_about.setObjectName('btnAbout')
-        self.btn_about.setIcon(self.style().standardIcon(QStyle.SP_MessageBoxInformation))
-        self.btn_about.setFixedWidth(30)
-        self.btn_about.setIconSize(QSize(16, 16))
-        self.btn_about.setToolTip('关于: 版本与联系方式')
-        self.btn_about.setCursor(Qt.PointingHandCursor)
-        self.btn_about.clicked.connect(
-            lambda: show_help_dialog(self, section='sec-about'))
-        tool.addWidget(self.btn_about)
+        # 帮助弹窗已包含「关于」章节, 工具栏不再单独设置重复的关于按钮
         # 浅色/深色主题切换按钮 (共享主题模块提供图标与记忆)
         self.btn_theme = self.theme_ctl.make_button(self)
         tool.addWidget(self.btn_theme)
@@ -3353,7 +3344,7 @@ class CompareWindow(QMainWindow):
         # (纯图标按钮 sizeHint 偏高, 文字按钮偏矮, 锁死任意高度都会错位)
         for b in (self.btn_toggle_left, self.btn_play, b_prev, b_next,
                   self.btn_reset, self.btn_split, self.btn_fs, self.btn_score,
-                  self.btn_hw, b_help, self.btn_about, self.btn_theme):
+                  self.btn_hw, b_help, self.btn_theme):
             sp = b.sizePolicy()
             sp.setVerticalPolicy(QSizePolicy.Expanding)
             b.setSizePolicy(sp)

@@ -89,7 +89,7 @@ def main():
         assert kw in vc._HELP_HTML, "帮助缺关键词: " + kw
     for banned in ["preBlur", "PRAP", "prap", "onnx", "模型"]:
         assert banned not in vc._HELP_HTML, "帮助不应出现: " + banned
-    assert vc.APP_VERSION == "1.0.0.11", vc.APP_VERSION
+    assert vc.APP_VERSION == "1.0.0.12", vc.APP_VERSION
     print("2. 帮助说明与版本 OK")
 
     win = vc.CompareWindow()
@@ -626,7 +626,11 @@ def main():
         "主观打分提示不应出现模型名: " + win.btn_score.toolTip()
     assert win.btn_hw.toolTip() == '解码设置: 软解 / 硬解', win.btn_hw.toolTip()
     assert win.b_help.toolTip() == '使用帮助 (F1)', win.b_help.toolTip()
-    assert win.btn_about.toolTip() == '关于: 版本与联系方式', win.btn_about.toolTip()
+    # 工具栏不再有重复的「关于」按钮 (其功能已并入帮助弹窗)
+    assert not hasattr(win, 'btn_about'), '工具栏应已移除「关于」按钮'
+    help_btns_all = [b for b in win.findChildren(vc.QPushButton)
+                     if b.toolTip() and '使用帮助' in b.toolTip()]
+    assert len(help_btns_all) == 1 and help_btns_all[0] is win.b_help, help_btns_all
     assert win.btn_reset_fs.toolTip() == '复位到开头并清除偏移 (Home)', win.btn_reset_fs.toolTip()
     assert len(win.btn_play_fs.toolTip()) <= 16 and len(win.slider_fs.toolTip()) <= 16
     # 分屏内单屏步进按钮提示也精简为短句
@@ -734,25 +738,12 @@ def main():
                 tc.toggle()
     finally:
         vc.QDialog.exec = orig_exec
-    # 工具栏「关于」按钮直接打开帮助并定位到「关于」章节
-    captured.clear()
-    orig_exec = vc.QDialog.exec
-    vc.QDialog.exec = fake_exec
-    try:
-        win.btn_about.click()
-        app.processEvents()
-        dlg3 = captured.get('dlg')
-        assert dlg3 is not None and dlg3.objectName() == 'helpDialog'
-        navs3 = [b for b in dlg3.findChildren(vc.QPushButton)
-                 if b.objectName() == 'helpNavBtn']
-        assert len(navs3) == 4 and navs3[3].isChecked(), [b.isChecked() for b in navs3]
-        tb3 = dlg3.findChild(vc.QTextBrowser, 'helpContent')
-        assert 'lirizkd@qq.com' in tb3.toPlainText()
-        dlg3.close()
-        app.processEvents()
-    finally:
-        vc.QDialog.exec = orig_exec
-    print("20. 帮助弹窗改版 (标题栏/目录导航/滚动联动/单关闭按钮/卡片正文/关于/主题适配/关闭) OK")
+    # 工具栏只保留帮助按钮, 不再重复设置「关于」按钮; 版本与联系人仍在帮助「关于」章节
+    assert not hasattr(win, 'btn_about'), '工具栏不应再有「关于」按钮'
+    assert not [b for b in win.findChildren(vc.QPushButton)
+                if b.toolTip() and '关于' in b.toolTip()], '存在重复的关于按钮'
+    assert 'lirizkd@qq.com' in vc._HELP_HTML and vc.APP_VERSION in vc._HELP_HTML
+    print("20. 帮助弹窗改版 (标题栏/目录导航/滚动联动/单关闭按钮/卡片正文/关于/主题适配/关闭/无重复关于按钮) OK")
 
     # ---- 21. 实时帧率: 每秒最多刷新一次 + 四舍五入整数 ----
     p_fps = win.panes[0]
