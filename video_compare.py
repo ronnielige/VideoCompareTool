@@ -44,7 +44,7 @@ if _THEME_PARENT not in sys.path:
 from ui_theme import ThemeController, build_qss, load_theme, transport_icon, get_colors
 
 APP_NAME = "视频对比工具"
-APP_VERSION = "1.0.0.6"     # 重大更新后由用户指定升级
+APP_VERSION = "1.0.0.7"     # 重大更新后由用户指定升级
 MAX_PANES = 9
 LOW_MEM_THRESHOLD_MB = 500   # 系统可用内存低于此值时新分屏暂不自动加载(等用户强行加载)
 FRAME_CACHE = 3          # 每路帧缓存上限(播放时解码线程领先上限)
@@ -412,7 +412,7 @@ _HELP_HTML = _HELP_STYLE + '''
 <li><b>添加视频</b>：点「打开视频」按钮，或直接把视频文件 / 文件夹拖进窗口（记住上次打开的目录）。</li>
 <li><b>切换分屏</b>：勾选左侧列表实时切换分屏，最多 9 路（3×3）；添加后自动勾选前两个直接进入对比。</li>
 <li><b>同步播放</b>：所有分屏帧级时间戳对齐，解码慢时自动等最慢一路，同步优先于实时。</li>
-<li><b>帧进 / 帧退</b>：← / → 快捷键或工具栏 ⟲⟳ 按钮，所有分屏等全部解码到齐后一次性同帧切换（单击分屏画面不再步进，避免误触）。<b>单分屏步进</b>：暂停时每个分屏右上角还有「⏮ / ⏭」两个小按钮，只让<b>该分屏</b>前进 / 后退一帧，其余分屏画面保持不动 —— 用于多路视频帧时间不完全对齐时手动逐帧对齐（播放中按钮自动隐藏；连续点击 / 双击按钮会连续步进，不会触发画面缩放）。单分屏步进产生的偏移会<b>延续到播放阶段</b>：该分屏以自己的偏移时间戳与其他分屏同步播放（不再被拉回同一时间戳），暂停、拖动进度条后也保持，复位或重新勾选视频后清除；AB 分割模式下左右两半也各有一对步进按钮。</li>
+<li><b>帧进 / 帧退</b>：← / → 快捷键或工具栏 ⟲⟳ 按钮，所有分屏等全部解码到齐后一次性同帧切换（单击分屏画面不再步进，避免误触）。<b>单分屏步进</b>：暂停时每个分屏右上角还有「⏮ / ⏭」两个小按钮，只让<b>该分屏</b>前进 / 后退一帧，其余分屏画面保持不动 —— 用于多路视频帧时间不完全对齐时手动逐帧对齐（播放中按钮自动隐藏；连续点击 / 双击按钮会连续步进，不会触发画面缩放）；<b>帧进</b>直接沿用当前解码现场顺序取下一帧，瞬时切换且不弹“正在跳转”，只有<b>帧退</b>才需要向前重新定位（可能稍慢）。单分屏步进产生的偏移会<b>延续到播放阶段</b>：该分屏以自己的偏移时间戳与其他分屏同步播放（不再被拉回同一时间戳），暂停、拖动进度条后也保持，复位或重新勾选视频后清除；AB 分割模式下左右两半也各有一对步进按钮。</li>
 <li><b>进度条</b>：拖动 / 点击后所有分屏跳到同一时间点；鼠标悬浮显示该位置的时间点，并提示当前可用的入/出点操作。</li>
 <li><b>片段循环对比</b>：进度条上<b>右键</b>设<b>入点</b>（橙线），再移位置<b>右键</b>设<b>出点</b>（蓝线），播放自动在两点间循环，便于反复对比某一段；已设满时再次右键=清除并重设。左键按住竖线可拖动微调位置；鼠标悬浮到竖线上，顶部出现 ✕ 操作条，点击可单独删除入点 / 出点或全部删除。全屏进度条同样支持。</li>
 <li><b>全屏控制条</b>：全屏模式下鼠标移到屏幕底部浮现播放 / 暂停与进度条，支持拖动 seek，移开后自动隐藏。</li>
@@ -582,6 +582,59 @@ def open_video_meta(path):
 
 
 # ============================================================ 解码线程
+class _SequentialReader:
+    """顺序解码游标: 包装 demux + decode, 保留预读帧, 支持不 seek 逐帧前进。
+
+    原实现用 ctn.decode(video=0) 解到目标帧后 break, 生成器关闭会丢掉已经
+    解出的后续帧, 且 seek 后线程回到 idle 命令循环, 帧进只能重新 seek 从
+    关键帧一路解到目标(长 GOP 的 4K 视频很慢)。这里把 demux 生成器与已解
+    出的帧队列持久化: seek 定位到目标帧后保留游标, 之后的单帧前进只需从
+    游标顺序吐下一帧, 无需任何 seek。
+    """
+    def __init__(self, ctn, st, tb, t0, log_packet):
+        self._demux = ctn.demux(st)
+        self._tb = tb
+        self._t0 = t0
+        self._log_packet = log_packet
+        self._frames = deque()           # 已解出但尚未被取走的 (归一化 pts, frame)
+        self._eof = False
+
+    def next_frame(self):
+        """返回下一帧 (归一化 pts, av.VideoFrame); 到 EOF 返回 None。"""
+        while not self._frames:
+            if self._eof:
+                return None
+            try:
+                pkt = next(self._demux)
+            except StopIteration:
+                self._eof = True
+                return None
+            if pkt is None:
+                continue
+            pp = (float(pkt.pts * self._tb) - self._t0
+                  if pkt.pts is not None else None)
+            psz = int(pkt.size or 0)
+            if pp is not None and psz > 0:
+                self._log_packet(pp, psz)
+            for fr in pkt.decode():
+                pts = (float(fr.pts * self._tb) - self._t0
+                       if fr.pts is not None else
+                       (pp if pp is not None else 0.0))
+                self._frames.append((pts, fr))
+        return self._frames.popleft()
+
+    def push_front(self, item):
+        self._frames.appendleft(item)
+
+    def close(self):
+        try:
+            self._demux.close()
+        except Exception:
+            pass
+        self._frames.clear()
+        self._eof = True
+
+
 class VideoSource(QObject):
     """一路视频的解码线程封装。UI 通过命令队列交互, 帧写共享缓存。"""
     frameReady = Signal(int, float, object)   # pane_idx, pts, seek 代数(gen)
@@ -613,6 +666,8 @@ class VideoSource(QObject):
         # 以该标记为准, 避免旧命令覆盖更新的暂停/请求。
         self._want_play = False
         self._decoded_pts = None         # 最新解码到的 pts (线程写, UI 读)
+        # 顺序解码游标: seek 定位/暂停停车后保留, 帧进时直接顺序取下一帧(免 seek)
+        self._reader = None
         # 实时码率: 解码线程记录每个 packet 的 (归一化 pts, size), UI 按
         # 播放头位置取最近 1 秒视频时间内的字节和换算 kbps。按 PTS 而非
         # wall clock 统计, 预解码领先/背压等待都不会让码率虚高虚低。
@@ -654,6 +709,47 @@ class VideoSource(QObject):
         self.mode = "playing"
         self._cmd.put(("resume", float(t)))
         return True
+
+    def can_advance(self):
+        """当前是否有可用的顺序解码游标 (单帧前进可免 seek)。"""
+        th = getattr(self, "_thread", None)
+        return self._reader is not None and (th is None or th.is_alive())
+
+    def request_advance(self, target_pts, gen=None):
+        """暂停态单帧前进: 不清缓存、不 seek, 顺序解码到 target_pts。"""
+        self._cmd.put(("advance", (float(target_pts), gen)))
+
+    def _close_reader(self):
+        if self._reader is not None:
+            self._reader.close()
+            self._reader = None
+
+    def _advance_reader(self, reader, target_pts, gen=None):
+        """从顺序游标解码推进到 target_pts, 帧入缓存并回 frameReady(gen)。
+
+        不改变 mode、不 seek、不清已有缓存。即使已到 EOF 也回一次信号,
+        避免 UI 栅栏白等 600ms 超时。
+        """
+        last = None
+        if reader is not None:
+            while True:
+                item = reader.next_frame()
+                if item is None:
+                    break
+                pts, fr = item
+                arr = self._rotate(self._frame_to_array(fr))
+                self._decoded_pts = pts
+                last = pts
+                self._push(pts, arr)
+                if pts >= float(target_pts) - 1e-6:
+                    break
+        done = last if last is not None else (
+            self._decoded_pts if self._decoded_pts is not None else 0.0)
+        self.frameReady.emit(self.idx, done, gen)
+
+    def _do_advance_cmd(self, arg):
+        target_pts, gen = arg
+        self._advance_reader(self._reader, target_pts, gen)
 
     def stop(self):
         self._want_play = False
@@ -770,6 +866,8 @@ class VideoSource(QObject):
                         self._do_seek_cmd(ctn, st, tb, arg)
                     elif kind == "play":
                         self._do_play_cmd(ctn, st, tb, arg)
+                    elif kind == "advance":
+                        self._do_advance_cmd(arg)
                     elif kind == "resume":
                         # 续播请求与 seek 完成竞态时(UI 看到刚 idle 就 resume),
                         # 线程已退回命令循环: 按普通播放处理, 不能丢弃否则卡住
@@ -790,6 +888,8 @@ class VideoSource(QObject):
                             try:
                                 if kind == "seek":
                                     self._do_seek_cmd(ctn, st, tb, arg)
+                                elif kind == "advance":
+                                    self._do_advance_cmd(arg)
                                 else:
                                     self._do_play_cmd(ctn, st, tb, arg)
                                 continue
@@ -798,6 +898,7 @@ class VideoSource(QObject):
                     self.mode = "idle"
                     self.statusChanged.emit(self.idx, "error:解码失败: %s" % e)
         finally:
+            self._close_reader()
             try:
                 ctn.close()
             except Exception:
@@ -805,6 +906,7 @@ class VideoSource(QObject):
 
     def _reopen_sw(self, old_ctn):
         """硬解开成功但解码失败时: 关掉旧容器换软解重开。失败返回 None。"""
+        self._close_reader()
         try:
             old_ctn.close()
         except Exception:
@@ -900,22 +1002,32 @@ class VideoSource(QObject):
 
         TS 等容器 seek 粒度粗(按字节估算, 可向前偏 1s+), 落点可能已在目标
         之后 -> 逐步回退重试 (0.5/1/2/4/8s), 回退到 0 仍越过则接受首帧。
+        定位成功后保留顺序游标 self._reader (停在目标帧的下一帧处): 后续
+        帧进直接顺序取帧即可, 无需再次 seek 从关键帧解码。
         """
         t0 = self._t0
         for back in (0.0, 0.5, 1.0, 2.0, 4.0, 8.0):
             tt = t - back
             if tt < 0.0:
                 tt = 0.0
+            self._close_reader()
             try:
                 ctn.seek(int((tt + t0) / tb), stream=st,
                          backward=True, any_frame=False)
             except Exception:
                 continue
+            reader = _SequentialReader(
+                ctn, st, tb, t0,
+                lambda p, sz: self._note_packets([(p, sz)], p))
+            self._reader = reader
             best, best_pts = None, None
-            for fr in ctn.decode(video=0):
-                pts = (float(fr.pts * tb) - t0
-                       if fr.pts is not None else 0.0)
+            while True:
+                item = reader.next_frame()
+                if item is None:
+                    break
+                pts, fr = item
                 if pts > t + 1e-6:
+                    reader.push_front(item)   # 目标之后的帧留在游标里, 不丢帧
                     break
                 best, best_pts = fr, pts
             if best is not None:
@@ -923,49 +1035,48 @@ class VideoSource(QObject):
                 return arr, best_pts
             if tt <= 0.0:
                 # 已回退到起点仍越过目标 (首帧 pts > t): 接受首帧
-                try:
-                    ctn.seek(int(t0 / tb), stream=st,
-                             backward=True, any_frame=False)
-                    for fr in ctn.decode(video=0):
-                        pts = (float(fr.pts * tb) - t0
-                               if fr.pts is not None else 0.0)
-                        arr = self._rotate(self._frame_to_array(fr))
-                        return arr, pts
-                except Exception:
-                    pass
+                item = reader.next_frame()
+                if item is not None:
+                    pts, fr = item
+                    arr = self._rotate(self._frame_to_array(fr))
+                    return arr, pts
         return None, None
 
     def _play_from(self, ctn, st, tb, t):
         """从归一化时间 t 开始顺序解码, 持续 append 到帧缓存(带背压), 直到新命令/EOF。
 
         收到新的 play 命令时重新定位到新起点 (外层循环重跑)。
-        暂停(mode=idle)时不退出线程: 保留 demux 生成器与解码器现场停车
+        暂停(mode=idle)时不退出线程: 保留顺序解码游标(_SequentialReader)停车
         (_park_paused), 收到 resume 后从暂停处接着解码 —— 免去重新 seek
-        定位, 暂停后按播放秒续播; 暂停期间收到的 play/seek/stop 照常处理。
+        定位, 暂停后按播放秒续播。暂停期间的 advance(单帧前进) 也直接
+        从游标顺序吐帧, 不 seek; 期间收到 play/seek/stop 照常处理。
         解码异常不在此捕获, 上抛 _run 统一做硬解->软解兜底。
         """
         while True:
             # 用 _decode_at 精确定位 (处理 TS 粗粒度 seek 的回退重试),
-            # 顺带产出 t 处的定格帧, 播放起步画面不空窗;
-            # 解码器位置随后续 ctn.decode 自然衔接 t 之后的帧
+            # 顺带产出 t 处的定格帧, 播放起步画面不空窗; 定位成功后
+            # _decode_at 保留顺序游标, 后续帧直接从游标顺序解出。
             arr, pts = self._decode_at(ctn, st, tb, t)
+            reader = self._reader
             self._clear_frames()
             self._clear_bitrate()
             if arr is not None:
                 self._decoded_pts = pts
                 self._push(pts, arr)
                 self.frameReady.emit(self.idx, pts, None)
-            # demux 而非 ctn.decode(): 后者把 packet 藏起来拿不到 size,
-            # 无法统计码率。demux 后对每个 packet 调 decode() 解帧, 并把
-            # (packet.pts, packet.size) 收进批次, 随帧推进记录到窗口。
-            demux = ctn.demux(st)
+            if reader is None:
+                return                # 无法顺序解码(EOF/全部重试失败)
             restart = False
             while True:
                 if self.mode != "playing":
                     # 暂停: 不退出、不 seek, 保留解码现场停车等命令
                     action, arg = self._park_paused()
                     if action == "resume":
-                        continue          # 原地续播: 用同一个 demux 接着解
+                        continue          # 原地续播: 用同一个游标接着解
+                    if action == "advance":
+                        target_pts, gen = arg
+                        self._advance_reader(reader, target_pts, gen)
+                        continue          # 仍保持暂停, 继续等命令
                     if action == "seek":
                         # 离开停车现场: 立即清除可续播标记, 避免 UI 在 seek
                         # 刚完成时误判可续播发起 resume 而落空
@@ -1002,30 +1113,23 @@ class VideoSource(QObject):
                     break
                 if kind == "resume":
                     continue              # 已在播放中, 忽略(暂停瞬间下发的续播)
+                if kind == "advance":
+                    target_pts, gen = arg
+                    self._advance_reader(reader, target_pts, gen)
+                    continue
                 # 背压: 缓存满时等 UI 消费再解下一帧。暂停续播恢复时缓存
                 # 可能仍是满的 —— 若不在此先等, 续播首包会把最靠近播放头
                 # 的那帧挤掉(_push 超限丢最旧), 续播瞬间跳一帧
                 if len(self.frames) >= FRAME_CACHE:
                     time.sleep(0.004)
                     continue
-                # 取一个 packet: 记录其 size, 再解出该 packet 里的帧。
-                # 一个 packet 可能解出多帧(B 帧重排), 也可能 0 帧, 故用内层
-                # 生成器逐个取帧; 帧的 pts 与 packet 一致, 用同一时间基准。
-                try:
-                    pkt = next(demux)
-                except StopIteration:
+                item = reader.next_frame()
+                if item is None:
                     return  # EOF
-                pp = (float(pkt.pts * tb) - self._t0
-                      if pkt.pts is not None else None)
-                psz = int(pkt.size or 0)
-                if pp is not None and psz > 0:
-                    self._note_packets([(pp, psz)], pp)
-                for fr in pkt.decode():
-                    pts = (float(fr.pts * tb) - self._t0
-                           if fr.pts is not None else pp or 0.0)
-                    arr = self._rotate(self._frame_to_array(fr))
-                    self._decoded_pts = pts
-                    self._push(pts, arr)
+                pts, fr = item
+                arr = self._rotate(self._frame_to_array(fr))
+                self._decoded_pts = pts
+                self._push(pts, arr)
                 # 背压: 缓存满时等 UI 消费
                 while self.mode == "playing" and len(self.frames) >= FRAME_CACHE:
                     time.sleep(0.004)
@@ -1035,8 +1139,9 @@ class VideoSource(QObject):
     def _park_paused(self):
         """暂停停车: 停在命令队列上等命令, 返回 (action, arg)。
 
-        不清帧缓存、不做 seek, demux 生成器与解码器状态原样保留:
-        收到 resume 后回到 _play_from 用同一个 demux 继续解码(秒续播);
+        不清帧缓存、不做 seek, 顺序解码游标原样保留:
+        收到 resume 后回到 _play_from 继续解码(秒续播);
+        收到 advance 则顺序解出下一帧(单帧前进免 seek);
         期间收到 play(重新起播)/seek/stop 按各自语义处理。
         """
         self._parked = True
@@ -1059,6 +1164,8 @@ class VideoSource(QObject):
                 if kind == "seek":
                     self.mode = "seeking"
                     return "seek", arg
+                if kind == "advance":
+                    return "advance", arg
         finally:
             self._parked = False
 
@@ -4247,6 +4354,95 @@ class CompareWindow(QMainWindow):
         self._seek_tip_t0 = time.monotonic()
         self._seek_tip_timer.start(300)
 
+    def _next_cached_pts(self, pane, base):
+        """分屏缓存中严格大于 base 的最近一帧 pts; 没有返回 None。"""
+        if base is None:
+            return None
+        best = None
+        with pane._frames_lock:
+            for pts, _arr in pane._frames:
+                if pts > base + 1e-6 and (best is None or pts < best):
+                    best = pts
+        return best
+
+    def _show_step_offset_msg(self, pane, actives):
+        if pane is None or not actives:
+            return
+        np_, nm_ = actives[0]
+        self.statusBar().showMessage(
+            '分屏 %d 已相对全局时间轴偏移 %+.1f 帧 (播放时保持, 复位清除)'
+            % (np_.idx + 1, np_._sync_offset * max(nm_["fps"], 1.0)), 2500)
+
+    def _sync_step_transport(self):
+        """帧步进后同步进度条与时间标签 (不触发滑块信号)。"""
+        for s in (self.slider, self.slider_fs):
+            s.blockSignals(True)
+            s.setValue(int(self._clock_t * 1000))
+            s.blockSignals(False)
+        self._update_time_label()
+
+    def _step_forward_fast(self, actives, bases, targets, single):
+        """无 seek 快进一帧: 先用缓存里的下一帧, 缓存没有则顺序解码游标补一帧。
+
+        返回 True 表示已走快进路径(立即渲染或已向解码线程请求 advance,
+        由 frameReady 完成栅栏); False 表示没有可用顺序解码游标, 调用方
+        回退到原来的 seek 步进。
+        """
+        plan = {}      # pane_idx -> 实际目标时间戳
+        need = []
+        for p, _m in actives:
+            nx = self._next_cached_pts(p, bases[p.idx])
+            if nx is not None:
+                plan[p.idx] = nx
+            else:
+                if p.source is None or not p.source.can_advance():
+                    return False
+                plan[p.idx] = targets[p.idx]
+                need.append(p)
+        # 更新偏移/时钟 (与 seek 路径同语义: 单屏只改本路偏移, 全局步进重算时钟)
+        if single:
+            np_, _nm = actives[0]
+            np_._sync_offset = plan[np_.idx] - self._clock_t
+        else:
+            new_clock = max(plan[p.idx] - self._off(p) for p, _m in actives)
+            for p, _m in actives:
+                p._sync_offset = plan[p.idx] - new_clock
+            self._clock_t = new_clock
+        self._drop_prap_jobs()
+        self._step_targets = dict(plan)
+        self._sync_step_transport()
+        if not need:
+            # 缓存命中: 立即显示下一帧, 无需栅栏/等待解码线程
+            if self._barrier_pending is not None:
+                self._barrier_pending = None
+                self._barrier_scope = None
+                self._barrier_timer.stop()
+            self._hide_seek_tip()
+            changed = []
+            for p, _m in actives:
+                if p.display_at(self._eff_time(p)):
+                    changed.append(p)
+            if changed:
+                self._repaint_changed(changed)
+            if self._prap_on and not self.playing:
+                self._refresh_prap_display()
+            return True
+        # 缓存不足: 顺序解码一帧, 栅栏等 frameReady 后统一渲染;
+        # 不启动 _seek_tip_timer —— 单帧进不是跳转, 不弹“正在跳转”
+        self._hide_seek_tip()
+        self._seek_gen += 1
+        gen = self._seek_gen
+        self._barrier_gen = gen
+        self._barrier_pending = {p.idx for p, _m in actives}
+        self._barrier_scope = {p.idx for p, _m in actives}
+        self._barrier_timer.start()
+        self._cancel_start_barrier()
+        for p, _m in actives:
+            p._status = "ready"
+        for p in need:
+            p.source.request_advance(plan[p.idx], gen)
+        return True
+
     def step(self, direction, pane=None):
         """帧步进: 各路从自己的当前基准帧出发前进/后退一帧。
 
@@ -4256,7 +4452,10 @@ class CompareWindow(QMainWindow):
         多路视频的帧时间网格有微偏移(起播时间/封装不同), 若按统一时钟
         步进, 有的路恰好落在"无新帧"区间 -> 帧进时部分分屏不动。
         以各路自身基准 +1/-1 帧, 每路必然命中相邻帧。
-        基准选择: 该路 seek 请求尚在解码中(栅栏激活)时用最近请求的
+        帧进免 seek: 解码游标一直在解码现场, 优先直接取缓存里的下一帧,
+        没有则让解码线程顺序解一帧(不重新 seek、不弹“正在跳转”)。
+        帧退/无游标兜底仍走 seek 路径。
+        基准选择: 该路步进请求尚在解码中(栅栏激活)时用最近请求的
         目标帧, 否则用当前显示帧 —— 连续快速点击时每次都从上一次
         请求的位置继续 +1, 不会重复落在同一帧上。
         """
@@ -4268,6 +4467,7 @@ class CompareWindow(QMainWindow):
             if not actives:
                 return
         self.pause()
+        bases = {}
         targets = {}
         for p, m in actives:
             fps = max(m["fps"], 1.0)
@@ -4277,24 +4477,27 @@ class CompareWindow(QMainWindow):
                     p.idx, disp if disp is not None else self._eff_time(p))
             else:
                 base = disp if disp is not None else self._eff_time(p)
+            bases[p.idx] = base
             if direction > 0:
-                # 越过下一帧网格点(下一帧 pts 最小可偏 -半帧, 故加整帧间隔)
-                tt = base + 1.0 / fps + 1e-4
+                # 下一帧网格点(帧进精确到下一帧即可, 无需半帧容差)
+                tt = base + 1.0 / fps
             else:
                 # 回退一帧: 半帧间隔以内必落在前一帧, 且排除当前帧
                 tt = base - 0.5 / fps - 1e-6
             if m["duration"]:
                 tt = clamp(tt, 0.0, max(m["duration"] - 1e-3, 0.0))
             targets[p.idx] = tt
+        if direction > 0 and self._step_forward_fast(
+                actives, bases, targets, single=(pane is not None)):
+            self._show_step_offset_msg(pane, actives)
+            return
         if pane is not None:
             # 单分屏步进: 全局时钟(其他分屏)不动, 只把该路时间戳相对时钟偏移
             # 一帧; 偏移保存在该分屏上, 后续播放/暂停/拖动进度条都延续该偏移
             np_, nm_ = actives[0]
             np_._sync_offset = targets[np_.idx] - self._clock_t
             self._seek_to(targets, clock=self._clock_t)
-            self.statusBar().showMessage(
-                '分屏 %d 已相对全局时间轴偏移 %+.1f 帧 (播放时保持, 复位清除)'
-                % (np_.idx + 1, np_._sync_offset * max(nm_["fps"], 1.0)), 2500)
+            self._show_step_offset_msg(pane, actives)
             return
         # 全局步进: 每路按自身帧网格前进/后退一帧; 更新全局时钟并重算各路
         # 偏移, 保证 时钟+偏移 恰好等于本次请求的目标时间戳

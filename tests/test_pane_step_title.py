@@ -84,9 +84,10 @@ def main():
 
     # ---- 2. 帮助与 README 说明 ----
     for kw in ["单分屏", "编码格式", "文件平均码率", "只让<b>该分屏</b>", "复位", "Home", "⇔ AB",
-               "延续到播放阶段", "旋转箭头", "左右两半也各有一对步进按钮"]:
+               "延续到播放阶段", "旋转箭头", "左右两半也各有一对步进按钮",
+               "顺序取下一帧", "正在跳转"]:
         assert kw in vc._HELP_HTML, "帮助缺关键词: " + kw
-    assert vc.APP_VERSION == "1.0.0.6", vc.APP_VERSION
+    assert vc.APP_VERSION == "1.0.0.7", vc.APP_VERSION
     print("2. 帮助说明与版本 OK")
 
     win = vc.CompareWindow()
@@ -479,6 +480,86 @@ def main():
     assert wait_seek(app, win)
     assert win._off(pa) == 0.0 and win._off(pb) == 0.0
     print("16. 单分屏帧退偏移同样延续到播放 OK")
+
+    # ---- 17. 帧进免 seek 快进: 缓存命中同步切换, 缓存空时顺序解码, 不弹“正在跳转” ----
+    win.btn_reset.click()
+    assert wait_seek(app, win), "步骤17前复位超时"
+    pa, pb = win.panes
+    # 17a: 播放->暂停后缓存里已有后续帧: 点帧进应同步立刻换帧且不触发 seek/advance
+    win.play()
+    t0 = time.time()
+    while time.time() - t0 < 0.7:
+        app.processEvents()
+        time.sleep(0.01)
+    win.pause()
+    t0 = time.time()
+    while time.time() - t0 < 0.15:
+        app.processEvents()
+        time.sleep(0.005)
+    b0 = pa.displayed_pts()
+    pb0 = pb.displayed_pts()
+    seek_calls, adv_calls = [], []
+    orig_seek, orig_adv = pa.source.request_seek, pa.source.request_advance
+    pa.source.request_seek = lambda t, gen=None: (
+        seek_calls.append(t), orig_seek(t, gen))[1]
+    pa.source.request_advance = lambda t, gen=None: (
+        adv_calls.append(t), orig_adv(t, gen))[1]
+    try:
+        win.step(+1, pa)
+        # 缓存命中路径: 无需等待事件循环, 当次调用内已换到下一帧
+        assert pa.displayed_pts() is not None and abs(
+            (pa.displayed_pts() - b0) - pin) < 1e-3, (
+            "缓存命中帧进未立即切换: %s -> %s" % (b0, pa.displayed_pts()))
+        assert pa.displayed_pts() != b0
+        assert not seek_calls, "帧进不应触发 seek: %s" % seek_calls
+        assert not adv_calls, "缓存命中时不应唤醒解码线程: %s" % adv_calls
+        assert win._barrier_pending is None, "缓存命中帧进不应挂栅栏等待"
+        assert not win._seek_tip_timer.isActive() and not win._seek_tip.isVisible(), \
+            "帧进不应弹出/计划弹出“正在跳转”提示"
+        assert pa.source._can_resume, "缓存命中帧进不应破坏续播解码现场"
+        assert pb.displayed_pts() == pb0, "单屏帧进影响到了其他分屏"
+        # 17b: 连续多步直到缓存耗尽 -> 由解码游标顺序 advance, 仍不 seek
+        n_after = 0
+        for _ in range(5):
+            win.step(+1, pa)
+            assert pump(app, lambda: win._barrier_pending is None, 2), "帧进超时"
+            assert not win._seek_tip_timer.isActive(), "顺序解码帧进不应弹“正在跳转”"
+            n_after += 1
+        assert not seek_calls, "连续帧进触发了 seek: %s" % seek_calls
+        assert adv_calls, "缓存耗尽后应通过 request_advance 顺序解码"
+        assert abs((pa.displayed_pts() - b0) - (n_after + 1) * pin) < 1e-3, (
+            "连续帧进总步数不对: %s -> %s (%d 步)" % (
+                b0, pa.displayed_pts(), n_after + 1))
+    finally:
+        pa.source.request_seek = orig_seek
+        pa.source.request_advance = orig_adv
+
+    # 17c: 刚 seek 完(缓存只有目标帧, 无预读帧) 点帧进: 顺序解码游标补一帧, 不重新 seek
+    win.seek_all(2.0)
+    assert wait_seek(app, win), "seek(2.0) 超时"
+    assert pump(app, lambda: pa.displayed_pts() is not None
+                and pa.displayed_pts() >= 1.95, 3)
+    b1 = pa.displayed_pts()
+    seek_calls2, adv_calls2 = [], []
+    orig_seek, orig_adv = pa.source.request_seek, pa.source.request_advance
+    pa.source.request_seek = lambda t, gen=None: (
+        seek_calls2.append(t), orig_seek(t, gen))[1]
+    pa.source.request_advance = lambda t, gen=None: (
+        adv_calls2.append(t), orig_adv(t, gen))[1]
+    try:
+        win.step(+1, pa)
+        assert pump(app, lambda: win._barrier_pending is None
+                    and pa.displayed_pts() is not None
+                    and pa.displayed_pts() > b1 + 1e-4, 2), "seek 后帧进超时"
+        assert abs((pa.displayed_pts() - b1) - pin) < 1e-3, (b1, pa.displayed_pts())
+        assert not seek_calls2, "seek 后帧进不应重新 seek: %s" % seek_calls2
+        assert adv_calls2, "seek 后帧进应走顺序 advance"
+        assert not win._seek_tip_timer.isActive() and not win._seek_tip.isVisible(), \
+            "seek 后帧进不应弹“正在跳转”"
+    finally:
+        pa.source.request_seek = orig_seek
+        pa.source.request_advance = orig_adv
+    print("17. 帧进免 seek 快进: 缓存同步命中 / 顺序解码补帧 / 不弹“正在跳转” OK")
 
     win.close()
     app.processEvents()
