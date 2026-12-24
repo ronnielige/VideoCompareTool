@@ -41,10 +41,11 @@ from PySide6.QtWidgets import (
 _THEME_PARENT = str(Path(__file__).resolve().parent.parent)
 if _THEME_PARENT not in sys.path:
     sys.path.insert(0, _THEME_PARENT)
-from ui_theme import ThemeController, build_qss, load_theme, transport_icon, get_colors
+from ui_theme import (ThemeController, build_qss, load_theme, transport_icon,
+                      get_colors, apply_titlebar_theme)
 
 APP_NAME = "视频对比工具"
-APP_VERSION = "1.0.0.9"     # 重大更新后由用户指定升级
+APP_VERSION = "1.0.0.10"     # 重大更新后由用户指定升级
 MAX_PANES = 9
 LOW_MEM_THRESHOLD_MB = 500   # 系统可用内存低于此值时新分屏暂不自动加载(等用户强行加载)
 FRAME_CACHE = 3          # 每路帧缓存上限(播放时解码线程领先上限)
@@ -430,13 +431,6 @@ QDialog#helpDialog QLabel#helpBadge {
 }
 QDialog#helpDialog QLabel#helpTitle { color: %(text)s; font-size: 18px; font-weight: 600; }
 QDialog#helpDialog QLabel#helpSub { color: %(text_2)s; font-size: 12px; }
-QDialog#helpDialog QPushButton#helpCloseX {
-    background: transparent; border: none; color: %(text_2)s;
-    font-size: 15px; border-radius: 8px; padding: 0;
-}
-QDialog#helpDialog QPushButton#helpCloseX:hover {
-    background: %(surface_hover)s; color: %(text)s;
-}
 QDialog#helpDialog QFrame#helpNav {
     background: %(panel)s; border: 1px solid %(border)s; border-radius: 12px;
 }
@@ -489,22 +483,22 @@ _HELP_BODY = ("""<a name="sec-func"></a>
 <li><b>复位</b>：工具栏旋转箭头按钮（或 Home 键）让所有视频回到 00:00 并暂停，清除单分屏偏移；全屏控制条也有复位按钮。</li>
 <li><b>AB 对比</b>：恰好勾选 2 路时显示「⇔ AB」，两路合为一屏分割对比，分割线可拖动；暂停时 A / B 两半也各有一对步进按钮。</li>
 <li><b>全屏控制条</b>：全屏下鼠标移至底部浮现播放 / 复位按钮与进度条，移开自动隐藏。</li>
-<li><b>缩放平移</b>：滚轮缩放、拖拽平移，所有分屏联动；双击切换适配 / 100%。</li>
+<li><b>缩放平移</b>：滚轮缩放、拖拽平移，所有分屏联动；双击或按 1 切换适配 / 100%。</li>
 <li><b>跨屏准星</b>：鼠标位置在其他分屏同步显示橙色定位准星。</li>
 <li><b>缩放徽章</b>：分屏右下角显示缩放比例。</li>
 <li><b>分屏标题</b>：左上依次显示文件名、分辨率与帧率、编码格式、文件平均码率及解码方式（绿=硬解，灰 CPU=软解）。</li>
-<li><b>实时帧率 / 码率</b>：播放中右上角显示实测 fps 与码率；暂停时该位置改为步进按钮。</li>
-<li><b>主观打分（仅暂停时）</b>：暂停后点工具栏 ★ 给各分屏当前画面打分，结果显示在左下角；播放中禁用，暂停后自动重算。</li>
+<li><b>实时帧率 / 码率</b>：播放中右上角显示实测帧率（整数，每秒刷新一次）与码率；暂停时该位置改为步进按钮。</li>
+<li><b>主观打分（仅暂停时）</b>：暂停后点工具栏 ★ 或按 M 给各分屏当前画面打分，结果显示在左下角；播放中禁用，暂停后自动重算。</li>
 <li><b>多分辨率归一</b>：不同分辨率以最高分辨率为基准对齐画面。</li>
 <li><b>内存保护</b>：可用内存低于 500MB 时，新勾选分屏需点「强行加载」。</li>
 <li><b>解码设置</b>：⚙ 中切换软解 / 自动分配 / 指定硬解后端。</li>
-<li><b>全屏对比</b>：F11 进入 / 退出，Esc 退出。</li>
+<li><b>全屏对比</b>：F 或 F11 进入 / 退出，Esc 退出。</li>
 </ul>
 
 <a name="sec-score"></a>
 <h2><span class="bar">▍</span>主观打分</h2>
 <ul>
-<li><b>操作</b>：暂停后点 ★（高亮蓝色），各分屏左下角先显示「正在计算主观打分…」，算完显示五项分数表；再点 ★ 关闭并清除。</li>
+<li><b>操作</b>：暂停后点 ★ 或按 M（高亮蓝色），各分屏左下角先显示「正在计算主观打分…」，算完显示五项分数表；再点 ★ 或再按 M 关闭并清除。</li>
 <li><b>评分项</b>：噪声 / 细节 / 光晕 / 模糊 / 压缩。</li>
 <li><b>仅暂停可用</b>：播放中 ★ 禁用（多路解码时打分太耗性能），暂停后自动重算。</li>
 <li><b>逐帧更新</b>：暂停下帧进 / 帧退、拖进度条等画面变化后自动重打分；同一帧结果缓存秒显。</li>
@@ -522,10 +516,10 @@ _HELP_BODY = ("""<a name="sec-func"></a>
 <tr><td class="k"><span>滚轮</span></td><td>以鼠标为中心缩放</td></tr>
 <tr><td class="k"><span>拖拽</span></td><td>平移画面</td></tr>
 <tr><td class="k"><span>双击分屏</span></td><td>适配窗口 ↔ 100%</td></tr>
-<tr><td class="k"><span>F</span></td><td>适配窗口</td></tr>
-<tr><td class="k"><span>1</span></td><td>100% 像素显示</td></tr>
-<tr><td class="k"><span>F11</span></td><td>进入 / 退出全屏对比</td></tr>
+<tr><td class="k"><span>1</span></td><td>适配窗口 ↔ 100% 切换</td></tr>
+<tr><td class="k"><span>F / F11</span></td><td>进入 / 退出全屏对比</td></tr>
 <tr><td class="k"><span>Esc</span></td><td>退出全屏</td></tr>
+<tr><td class="k"><span>M</span></td><td>切换主观打分（仅暂停可用）</td></tr>
 <tr><td class="k"><span>F1</span></td><td>打开本帮助</td></tr>
 </table>
 
@@ -580,13 +574,6 @@ def show_help_dialog(parent=None, section=None):
     tbox.addWidget(sub)
     hl.addLayout(tbox)
     hl.addStretch(1)
-    btn_x = QPushButton('✕')
-    btn_x.setObjectName('helpCloseX')
-    btn_x.setFixedSize(32, 32)
-    btn_x.setCursor(Qt.PointingHandCursor)
-    btn_x.setToolTip('关闭 (Esc)')
-    btn_x.clicked.connect(dlg.reject)
-    hl.addWidget(btn_x)
     root.addWidget(header)
 
     # ---- 主体: 左侧目录 + 右侧内容卡片 ----
@@ -609,14 +596,48 @@ def show_help_dialog(parent=None, section=None):
     nav_title.setObjectName('helpNavTitle')
     nav_lay.addWidget(nav_title)
     nav_btns = []
+    syncing_nav = [False]
 
     def _go(anchor, btn):
-        for b in nav_btns:
-            b.setChecked(b is btn)
-        if anchor == 'sec-func':
-            tb.verticalScrollBar().setValue(0)
+        syncing_nav[0] = True
+        try:
+            if anchor == 'sec-func':
+                tb.verticalScrollBar().setValue(0)
+            else:
+                tb.scrollToAnchor(anchor)
+            for b in nav_btns:
+                b.setChecked(b is btn)
+        finally:
+            syncing_nav[0] = False
+
+    def _sync_nav_by_scroll(_value=None):
+        """正文滚动时联动左侧目录: 高亮当前所在章节; 滚到底则高亮最后一节。"""
+        if syncing_nav[0] or not nav_btns:
+            return
+        sb = tb.verticalScrollBar()
+        doc = tb.document()
+        layout = doc.documentLayout()
+        ys = []
+        blk = doc.begin()
+        while blk.isValid():
+            if blk.text().startswith('▍'):
+                ys.append(layout.blockBoundingRect(blk).top())
+            blk = blk.next()
+        if not ys:
+            return
+        v = sb.value()
+        vh = tb.viewport().height()
+        total = doc.size().height()
+        if sb.maximum() > 0 and (v >= sb.maximum() - 2
+                                 or v + vh >= total - 12):
+            idx = min(len(nav_btns), len(ys)) - 1
         else:
-            tb.scrollToAnchor(anchor)
+            idx = 0
+            for i, y in enumerate(ys[:len(nav_btns)]):
+                if y <= v + 28:
+                    idx = i
+        for i, b in enumerate(nav_btns):
+            b.setChecked(i == idx)
 
     nav_items = (('功能说明', 'sec-func'), ('主观打分', 'sec-score'),
                  ('快捷键', 'sec-keys'), ('关于', 'sec-about'))
@@ -638,6 +659,7 @@ def show_help_dialog(parent=None, section=None):
                 nb.setChecked(True)
                 QTimer.singleShot(0, lambda a=anchor, b=nb: _go(a, b))
                 break
+    tb.verticalScrollBar().valueChanged.connect(_sync_nav_by_scroll)
     nav_lay.addStretch(1)
     nav_tip = QLabel('按 F1 可随时\n打开本帮助')
     nav_tip.setObjectName('helpNavTip')
@@ -672,6 +694,7 @@ def show_help_dialog(parent=None, section=None):
     fl.addWidget(b_close)
     root.addWidget(footer)
 
+    apply_titlebar_theme(dlg)       # 深色主题时系统标题栏同步变深
     dlg.exec()
 
 
@@ -1603,8 +1626,10 @@ class VideoPane(QWidget):
         self._frames = []
         self._frames_lock = threading.Lock()
         self._play_t0 = None             # 播放起点(追帧过滤用), pause/seek 时清除
-        self._fps_marks = deque(maxlen=48)   # 播放中画面切换时刻(实测帧率)
+        self._fps_marks = deque(maxlen=240)  # 播放中画面切换时刻(近 1.2s 窗口, 实测帧率)
         self._fps_playing = False        # 上一次 display_at 时的播放状态(检测起步清零)
+        self._fps_show_val = None        # 最近一次锁存的整数帧率(每秒最多刷新一次)
+        self._fps_show_t = 0.0           # 上述锁存值的时刻
         self._hw_backend = None          # 本路解码后端 ('cuda'/None=软解, 解码线程上报)
         self._load_t0 = None             # 本轮加载开始时刻(看门狗/解码中提示用)
         self._load_retries = 0           # 看门狗对本路已自动重试的次数(上限 3)
@@ -1732,6 +1757,8 @@ class VideoPane(QWidget):
         if playing and changed:
             if not self._fps_playing:
                 self._fps_marks.clear()
+                self._fps_show_val = None
+                self._fps_show_t = 0.0
                 self._fps_playing = True
             self._fps_marks.append(time.monotonic())
         elif not playing:
@@ -1739,14 +1766,24 @@ class VideoPane(QWidget):
         return changed
 
     def measured_fps(self):
-        """近约 1s 的实测显示帧率; 样本不足返回 None。"""
+        """近约 1s 的实测显示帧率(整数, 四舍五入); 每秒最多刷新一次防闪烁。
+
+        只使用最近约 1.2s 的画面切换时刻计算; 显示值按 1s 周期锁存,
+        同一秒内多次重绘返回同一个整数; 样本不足时返回上一次锁存值/None。
+        """
         m = self._fps_marks
+        now = time.monotonic()
+        while m and now - m[0] > 1.2:
+            m.popleft()
         if len(m) < 2:
-            return None
+            return self._fps_show_val
         span = m[-1] - m[0]
         if span < 0.25:
-            return None
-        return (len(m) - 1) / span
+            return self._fps_show_val
+        if self._fps_show_val is None or now - self._fps_show_t >= 1.0:
+            self._fps_show_val = int(round((len(m) - 1) / span))
+            self._fps_show_t = now
+        return self._fps_show_val
 
     def measured_bitrate(self):
         """当前显示帧附近的实时码率(kbps 整数); 无源/样本不足返回 None。"""
@@ -2169,7 +2206,7 @@ class VideoPane(QWidget):
                 right_x = bx - 4
             fps_m = self.measured_fps()
             if fps_m is not None:
-                ftxt = "%.1f fps" % fps_m
+                ftxt = "%d fps" % fps_m
                 fw_ = fm2.horizontalAdvance(ftxt) + 12
                 fx = right_x - fw_
                 p.fillRect(fx, 3, fw_, 18, QColor(0, 0, 0, 150))
@@ -2500,7 +2537,7 @@ class WipePane(QWidget):
                 fps_m = pt.measured_fps()
                 if fps_m is None:
                     continue
-                ftxt = "%.1f fps" % fps_m
+                ftxt = "%d fps" % fps_m
                 fw3 = fm2.horizontalAdvance(ftxt) + 12
                 fx = edge - fw3
                 p.fillRect(int(fx), 26, fw3, 18, QColor(0, 0, 0, 150))
@@ -3177,7 +3214,7 @@ class CompareWindow(QMainWindow):
         tool.addWidget(self.btn_split)
         self.btn_fs = QPushButton('⛶')
         self.btn_fs.setObjectName('btnFs')
-        self.btn_fs.setToolTip('全屏对比 (F11)')
+        self.btn_fs.setToolTip('全屏对比 (F / F11)')
         self.btn_fs.clicked.connect(self.toggle_fullscreen_mode)
         tool.addWidget(self.btn_fs)
         # 主观打分按钮 (星形纯图标, 不占文字和进度条宽度): 仅暂停时可用
@@ -3411,10 +3448,11 @@ class CompareWindow(QMainWindow):
         QShortcut(QKeySequence(Qt.Key_Left), self, lambda: self.step(-1))
         QShortcut(QKeySequence(Qt.Key_Right), self, lambda: self.step(+1))
         QShortcut(QKeySequence(Qt.Key_Home), self, self.reset_all)
+        QShortcut(QKeySequence(Qt.Key_F), self, self.toggle_fullscreen_mode)
         QShortcut(QKeySequence(Qt.Key_F11), self, self.toggle_fullscreen_mode)
         QShortcut(QKeySequence(Qt.Key_Escape), self, self._escape_pressed)
-        QShortcut(QKeySequence(Qt.Key_F), self, self.vs.set_fit)
-        QShortcut(QKeySequence(Qt.Key_1), self, self.apply_100)
+        QShortcut(QKeySequence(Qt.Key_1), self, self.toggle_fit_100)
+        QShortcut(QKeySequence(Qt.Key_M), self, self.toggle_score_shortcut)
         QShortcut(QKeySequence(Qt.Key_F1), self, lambda: show_help_dialog(self))
 
         self.vs.on_change = None   # 缩放比例由各分屏/分割视图右下角徽章自绘
@@ -4161,8 +4199,32 @@ class CompareWindow(QMainWindow):
         if self._wipe_pane is not None:
             self._wipe_pane.update()
 
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        # 窗口显示后(句柄已稳定)让系统标题栏跟随当前浅/深色主题
+        apply_titlebar_theme(self)
+
+    def toggle_fit_100(self):
+        """1 键: 适配窗口 ↔ 100% 像素显示 切换 (与双击分屏一致)。"""
+        if self.vs.fit:
+            self.apply_100()
+        else:
+            self.vs.set_fit()
+
+    def toggle_score_shortcut(self):
+        """M 键: 切换主观打分开关 (与点击 ★ 按钮一致; 播放中禁用并提示)。"""
+        if self.playing:
+            self.statusBar().showMessage('播放中不调用主观打分, 请先暂停', 4000)
+            return
+        want = not self._prap_on
+        if want and not self.btn_score.isEnabled():
+            return
+        self.btn_score.setChecked(want)
+        self._on_score_btn(want)
+
     def _on_transport_theme(self, theme):
         """主题切换后重画帧步进/打分图标, 保持与按钮文字色一致。"""
+        apply_titlebar_theme(self, theme == 'dark')
         fg = get_colors()['text_2']
         self._btn_prev.setIcon(transport_icon('prev', fg))
         self._btn_next.setIcon(transport_icon('next', fg))
@@ -4248,6 +4310,11 @@ class CompareWindow(QMainWindow):
             p._play_t0 = None
             p.source.mode = "idle"
             p.source._want_play = False
+            if hasattr(p, "_fps_marks"):
+                p._fps_playing = False
+                p._fps_marks.clear()
+                p._fps_show_val = None
+                p._fps_show_t = 0.0
         self._play_pending = False
         self._play_tip_timer.stop()
         if self._seek_tip.isVisible() and self._seek_tip_kind == 'play':

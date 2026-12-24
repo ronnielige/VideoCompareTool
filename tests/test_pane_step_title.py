@@ -89,7 +89,7 @@ def main():
         assert kw in vc._HELP_HTML, "帮助缺关键词: " + kw
     for banned in ["preBlur", "PRAP", "prap", "onnx", "模型"]:
         assert banned not in vc._HELP_HTML, "帮助不应出现: " + banned
-    assert vc.APP_VERSION == "1.0.0.9", vc.APP_VERSION
+    assert vc.APP_VERSION == "1.0.0.10", vc.APP_VERSION
     print("2. 帮助说明与版本 OK")
 
     win = vc.CompareWindow()
@@ -620,7 +620,7 @@ def main():
         assert len(tip) <= 24, "tooltip 仍过长: %s (%d) %r" % (b.objectName(), len(tip), tip)
     assert win.btn_reset.toolTip() == '复位到开头并清除偏移 (Home)', win.btn_reset.toolTip()
     assert win.btn_split.toolTip() == 'AB 对比: 两路合为一屏分割对比', win.btn_split.toolTip()
-    assert win.btn_fs.toolTip() == '全屏对比 (F11)', win.btn_fs.toolTip()
+    assert win.btn_fs.toolTip() == '全屏对比 (F / F11)', win.btn_fs.toolTip()
     assert win.btn_score.toolTip() == '主观打分: 仅暂停可用 (播放中禁用)', win.btn_score.toolTip()
     assert 'PRAP' not in win.btn_score.toolTip() and 'prap' not in win.btn_score.toolTip(), \
         "主观打分提示不应出现模型名: " + win.btn_score.toolTip()
@@ -658,7 +658,8 @@ def main():
         tb = dlg.findChild(vc.QTextBrowser, 'helpContent')
         assert tb is not None, "缺少帮助正文控件"
         plain = tb.toPlainText()
-        for kw in ('功能说明', '主观打分', '快捷键', '帧进 / 帧退', 'F11',
+        for kw in ('功能说明', '主观打分', '快捷键', '帧进 / 帧退', 'F / F11',
+                   'F11', '切换主观打分', '适配窗口 ↔ 100% 切换',
                    '关于', '版本', 'lirizkd@qq.com'):
             assert kw in plain, "帮助正文缺内容: " + kw
         for banned in ('preBlur', 'PRAP', 'prap', 'onnx', '模型'):
@@ -685,6 +686,30 @@ def main():
         navs[0].click()
         app.processEvents()
         assert sb.value() == 0, "点击「功能说明」未回到顶部: %d" % sb.value()
+        # 只保留标题栏上的系统关闭按钮, 弹窗内部不再有第二个 ✕
+        assert not [b for b in dlg.findChildren(vc.QPushButton)
+                    if b.objectName() == 'helpCloseX'], "帮助窗内仍有重复的 ✕ 关闭按钮"
+        # 滚动联动: 正文滚动时左侧目录高亮跟随当前章节
+        doc = tb.document()
+        layout = doc.documentLayout()
+        ys = []
+        blk = doc.begin()
+        while blk.isValid():
+            if blk.text().startswith('▍'):
+                ys.append(layout.blockBoundingRect(blk).top())
+            blk = blk.next()
+        assert len(ys) == 4, ys
+        sb.setValue(sb.maximum())
+        app.processEvents()
+        assert navs[3].isChecked() and not navs[0].isChecked(), "滚到底部未联动高亮「关于」"
+        sb.setValue(0)
+        app.processEvents()
+        assert navs[0].isChecked(), "滚回顶部未联动高亮「功能说明」"
+        sb.setValue(int(ys[1]) + 6)
+        app.processEvents()
+        assert navs[1].isChecked(), "滚到「主观打分」未联动高亮, val=%d" % sb.value()
+        sb.setValue(0)
+        app.processEvents()
         close_btn = dlg.findChild(vc.QPushButton, 'helpCloseBtn')
         assert close_btn is not None and close_btn.text() == '关闭'
         close_btn.click()
@@ -727,7 +752,84 @@ def main():
         app.processEvents()
     finally:
         vc.QDialog.exec = orig_exec
-    print("20. 帮助弹窗改版 (标题栏/目录导航/卡片正文/关于/主题适配/关闭) OK")
+    print("20. 帮助弹窗改版 (标题栏/目录导航/滚动联动/单关闭按钮/卡片正文/关于/主题适配/关闭) OK")
+
+    # ---- 21. 实时帧率: 每秒最多刷新一次 + 四舍五入整数 ----
+    p_fps = win.panes[0]
+    p_fps._fps_marks.clear()
+    p_fps._fps_show_val = None
+    p_fps._fps_show_t = 0.0
+    now = time.monotonic()
+    for i in range(26):
+        p_fps._fps_marks.append(now - 1.0 + i / 25.0)
+    v1 = p_fps.measured_fps()
+    assert isinstance(v1, int) and v1 == 25, v1
+    # 同一秒内样本变了也不刷新显示值 (不再每帧跳动闪烁)
+    p_fps._fps_marks.clear()
+    now = time.monotonic()
+    for i in range(31):
+        p_fps._fps_marks.append(now - 1.0 + i / 30.0)
+    v2 = p_fps.measured_fps()
+    assert v2 == v1, (v1, v2)
+    # 到下一个 1s 刷新周期 -> 更新为新帧率(整数)
+    p_fps._fps_show_t -= 1.01
+    v3 = p_fps.measured_fps()
+    assert isinstance(v3, int) and v3 == 30, v3
+    # 非整数真实帧率四舍五入: 24.6 -> 25
+    p_fps._fps_marks.clear()
+    now = time.monotonic()
+    for i in range(25):
+        p_fps._fps_marks.append(now - 1.0 + i / 24.6)
+    p_fps._fps_show_t -= 1.01
+    v4 = p_fps.measured_fps()
+    assert isinstance(v4, int) and v4 == 25, v4
+    print("21. 实时帧率每秒刷新一次+四舍五入整数 (%d/%d/%d/%d) OK" % (v1, v2, v3, v4))
+
+    # ---- 22. 快捷键: F/F11 切换全屏, 1 切换适配/100%, M 切换打分 ----
+    win.activateWindow()
+    win.raise_()
+    win.setFocus()
+    app.processEvents()
+    assert not win.playing and not win._prap_on
+    QTest.keyClick(win, Qt.Key_M)
+    app.processEvents()
+    assert win._prap_on and win.btn_score.isChecked(), "M 键未开启主观打分"
+    QTest.keyClick(win, Qt.Key_M)
+    app.processEvents()
+    assert not win._prap_on and not win.btn_score.isChecked(), "M 键未关闭主观打分"
+
+    assert win.vs.fit
+    QTest.keyClick(win, Qt.Key_1)
+    app.processEvents()
+    assert not win.vs.fit and abs(win.vs.zoom - 1.0) < 1e-6, (win.vs.fit, win.vs.zoom)
+    QTest.keyClick(win, Qt.Key_1)
+    app.processEvents()
+    assert win.vs.fit, "再按 1 应回到适配窗口"
+
+    def wait_fs():
+        t0 = time.time()
+        while time.time() - t0 < 4:
+            app.processEvents()
+            if not win._fs_transitioning:
+                return True
+            time.sleep(0.005)
+        return False
+
+    QTest.keyClick(win, Qt.Key_F)
+    app.processEvents()
+    assert win._fs_transitioning or win._fs_mode, "按 F 未触发全屏切换"
+    assert wait_fs() and win._fs_mode, "按 F 未进入全屏"
+    QTest.keyClick(win, Qt.Key_F)
+    app.processEvents()
+    assert wait_fs() and not win._fs_mode, "再按 F 未退出全屏"
+    QTest.keyClick(win, Qt.Key_F11)
+    app.processEvents()
+    assert wait_fs() and win._fs_mode, "按 F11 未进入全屏"
+    QTest.keyClick(win, Qt.Key_Escape)
+    app.processEvents()
+    assert wait_fs() and not win._fs_mode, "Esc 未退出全屏"
+    assert win.vs.fit
+    print("22. 快捷键 (F/F11 全屏, 1 适配/100%, M 打分) OK")
 
     win.close()
     app.processEvents()
