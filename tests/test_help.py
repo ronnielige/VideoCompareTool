@@ -8,8 +8,7 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PARENT = os.path.dirname(BASE)
 sys.path.insert(0, BASE)
-sys.path.insert(0, PARENT)
-sys.path.insert(0, os.path.join(PARENT, 'image_compare'))
+sys.path.insert(0, os.path.join(PARENT, 'image_compare'))   # 同级的图片对比工具仓库
 
 from PySide6.QtWidgets import QApplication, QDialog
 from PySide6.QtCore import Qt

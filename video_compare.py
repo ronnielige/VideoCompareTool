@@ -39,10 +39,10 @@ from PySide6.QtWidgets import (
     QStyleOptionSlider, QMessageBox,
 )
 
-# 共享主题模块位于两级目录之上(两个对比工具共用同一份美化代码)
-_THEME_PARENT = str(Path(__file__).resolve().parent.parent)
-if _THEME_PARENT not in sys.path:
-    sys.path.insert(0, _THEME_PARENT)
+# 主题模块 ui_theme.py 随本项目仓库一起分发 (与主程序同目录)
+_THEME_DIR = str(Path(__file__).resolve().parent)
+if _THEME_DIR not in sys.path:
+    sys.path.insert(0, _THEME_DIR)
 from ui_theme import (ThemeController, build_qss, load_theme, transport_icon,
                       get_colors, apply_titlebar_theme)
 

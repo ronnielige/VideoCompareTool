@@ -94,20 +94,18 @@ python -m PyInstaller --noconfirm "视频对比工具安装程序.spec"    # 单
 ## 项目结构
 
 ```
-../ui_theme.py             # 共享主题模块 (与图片对比工具共用, 浅色/深色 QSS + 切换按钮)
+ui_theme.py                # 主题模块 (本项目自带一份, 浅色/深色 QSS + 切换按钮)
 video_compare.py           # 主程序 (全部功能单文件实现, 含 PRAP 主观打分)
 res_6a1f8c3d.bin           # 内置资源包 (压缩+流加密存放; 运行时内存还原, 不保留可识别的模型/onnx 文件名)
 installer.py               # 单文件安装器 (解包 onedir 产物 + 快捷方式)
-视频对比工具.spec           # 主程序打包配置 (onedir, pathex=['..'] 引入共享主题)
+视频对比工具.spec           # 主程序打包配置 (onedir, 主题模块与主程序同目录)
 视频对比工具安装程序.spec    # 安装包打包配置 (onefile, 内嵌 onedir)
 icon.ico/.png/icon_512.png # 应用图标 (标题栏 / 任务栏 / exe 嵌入)
 tests/                     # 离屏自动化测试 (offscreen 平台, 无需显示器)
 ```
 
-> **共享主题依赖**：`ui_theme.py` 位于上级目录（两个对比工具共用同一份，改一处两边生效）。
-> 源码运行时主程序会自动把上级目录加入 `sys.path`；打包时两个 spec 的 `pathex=['..']`
-> 会让 PyInstaller 把该模块收进 exe。**单独拷贝本项目文件夹时，需一并带上 `../ui_theme.py`**，
-> 否则程序无法启动。
+> **主题模块**：`ui_theme.py` 已随本仓库一起分发（与主程序同目录），clone 本仓库即可直接运行和打包，不再依赖上级目录。
+> 图片对比工具仓库里也有一份同源的 `ui_theme.py`，两边各自独立维护，修改主题样式时需两边同步。
 
 ## 测试
 
