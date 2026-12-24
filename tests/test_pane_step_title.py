@@ -16,6 +16,7 @@ import numpy as np
 import video_compare as vc
 from PySide6.QtCore import QEvent, QPointF, QSettings, Qt
 from PySide6.QtGui import QMouseEvent
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 TMP = tempfile.mkdtemp(prefix="vc_step_title_")
@@ -82,9 +83,9 @@ def main():
     print("1. 元数据编码/码率与标题文案 OK:", title)
 
     # ---- 2. 帮助与 README 说明 ----
-    for kw in ["单分屏", "编码格式", "文件平均码率", "只让<b>该分屏</b>"]:
+    for kw in ["单分屏", "编码格式", "文件平均码率", "只让<b>该分屏</b>", "复位", "Home", "⇔ AB"]:
         assert kw in vc._HELP_HTML, "帮助缺关键词: " + kw
-    assert vc.APP_VERSION == "1.0.0.4", vc.APP_VERSION
+    assert vc.APP_VERSION == "1.0.0.5", vc.APP_VERSION
     print("2. 帮助说明与版本 OK")
 
     win = vc.CompareWindow()
@@ -203,6 +204,113 @@ def main():
     win.rebuild_panes()
     assert pump(app, lambda: win._barrier_pending is None, 15)
     print("9. AB 分割模式标题(编码/码率)绘制 OK")
+
+    # ---- 10. 播放后暂停(各分屏有预解码缓存): 单屏步进只动被点分屏, 其余不跟着跳 ----
+    pa, pb = win.panes
+    win.play()
+    t0 = time.time()
+    while time.time() - t0 < 0.7:
+        app.processEvents()
+        time.sleep(0.01)
+    win.pause()
+    t0 = time.time()
+    while time.time() - t0 < 0.25:
+        app.processEvents()
+        time.sleep(0.01)
+    snap_pts = [p.displayed_pts() for p in win.panes]
+    snap_frames = [len(p._frames) for p in win.panes]
+    src_img = pa.grab().toImage()
+    src_px = src_img.pixelColor(src_img.width() // 2, src_img.height() // 2).rgb()
+    b0 = pb.displayed_pts()
+    click(app, pb, QPointF(pb.step_btn_rect(+1).center()))
+    assert wait_seek(app, win), "带缓存时单屏帧进超时"
+    assert pump(app, lambda: pb.displayed_pts() != b0, 2), "分屏画面未前进"
+    assert abs((pb.displayed_pts() - b0) - 1.0 / 25) < 1e-3, (b0, pb.displayed_pts())
+    assert pa.displayed_pts() == snap_pts[0], \
+        "另一分屏被带着跳帧: %s -> %s" % (snap_pts[0], pa.displayed_pts())
+    assert len(pa._frames) == snap_frames[0], \
+        "另一分屏缓存被消费: %d -> %d" % (snap_frames[0], len(pa._frames))
+    now_img = pa.grab().toImage()
+    assert now_img.pixelColor(now_img.width() // 2, now_img.height() // 2).rgb() == src_px, \
+        "另一分屏画面内容发生了变化"
+    print("10. 有预解码缓存时单屏步进仍只动被点分屏 OK")
+
+    # ---- 11. 双击步进按钮 = 连续步进两帧, 不触发缩放/黑屏 ----
+    win.vs.set_fit()
+    app.processEvents()
+    fit0, zoom0 = win.vs.fit, win.vs.zoom
+    pa_pts0 = pa.displayed_pts()
+    pb_pts0 = pb.displayed_pts()
+    pos = QPointF(pb.step_btn_rect(+1).center())
+    app.sendEvent(pb, QMouseEvent(QEvent.MouseButtonPress, pos, Qt.LeftButton,
+                                  Qt.LeftButton, Qt.NoModifier))
+    app.sendEvent(pb, QMouseEvent(QEvent.MouseButtonRelease, pos, Qt.LeftButton,
+                                  Qt.NoButton, Qt.NoModifier))
+    app.sendEvent(pb, QMouseEvent(QEvent.MouseButtonDblClick, pos, Qt.LeftButton,
+                                  Qt.LeftButton, Qt.NoModifier))
+    app.sendEvent(pb, QMouseEvent(QEvent.MouseButtonRelease, pos, Qt.LeftButton,
+                                  Qt.NoButton, Qt.NoModifier))
+    assert wait_seek(app, win, 6), "双击单屏帧进超时"
+    assert pump(app, lambda: pb.displayed_pts() >= pb_pts0 + 2.0 / 25 - 1e-3, 3), \
+        "双击未连续步进 2 帧: %s -> %s" % (pb_pts0, pb.displayed_pts())
+    assert win.vs.fit == fit0 and win.vs.zoom == zoom0, \
+        "双击步进按钮误触发了缩放: fit=%s zoom=%s" % (win.vs.fit, win.vs.zoom)
+    assert pa.displayed_pts() == pa_pts0, "双击步进影响到了另一分屏"
+    img = pb.grab().toImage()
+    ss = 0
+    nn = 0
+    for yy in range(img.height() // 4, 3 * img.height() // 4, 12):
+        for xx in range(img.width() // 4, 3 * img.width() // 4, 12):
+            cc = img.pixelColor(xx, yy)
+            ss += cc.red() + cc.green() + cc.blue()
+            nn += 1
+    assert ss / nn > 60, "双击步进按钮后画面变黑 (bright=%.1f)" % (ss / nn)
+    # 画面空白处双击仍能正常切换 100% / 适配, 且锚点不会跑到画面外
+    c = QPointF(pa.width() / 2, pa.height() / 2)
+    app.sendEvent(pa, QMouseEvent(QEvent.MouseButtonDblClick, c, Qt.LeftButton,
+                                  Qt.LeftButton, Qt.NoModifier))
+    app.processEvents()
+    assert win.vs.fit is False, "画面双击应切到 100%%"
+    app.sendEvent(pa, QMouseEvent(QEvent.MouseButtonDblClick, c, Qt.LeftButton,
+                                  Qt.LeftButton, Qt.NoModifier))
+    app.processEvents()
+    assert win.vs.fit is True, "再次双击应回到适配"
+    print("11. 双击步进按钮连续步进 2 帧且不触发缩放/黑屏 OK")
+
+    # ---- 12. 复位按钮 / Home: 所有视频回到开头并暂停 ----
+    assert win.btn_reset.text() == '↺ 复位', win.btn_reset.text()
+    assert 'Home' in win.btn_reset.toolTip()
+    win.seek_all(1.2)
+    assert wait_seek(app, win), "复位前 seek 超时"
+    assert pump(app, lambda: all(p.displayed_pts() and p.displayed_pts() >= 1.0
+                                 for p in win.panes), 3)
+    win.play()
+    win.btn_reset.click()
+    assert wait_seek(app, win), "复位 seek 超时"
+    assert not win.playing, "点击复位应暂停播放"
+    assert win._clock_t == 0.0, win._clock_t
+    assert pump(app, lambda: all(p.displayed_pts() is not None and p.displayed_pts() <= 0.05
+                                 for p in win.panes), 3), \
+        "复位后未全部回到开头: %s" % [p.displayed_pts() for p in win.panes]
+    assert win.slider.value() == 0, win.slider.value()
+    win.seek_all(1.0)
+    assert wait_seek(app, win)
+    assert pump(app, lambda: all(p.displayed_pts() and p.displayed_pts() >= 0.8
+                                 for p in win.panes), 3)
+    QTest.keyClick(win, Qt.Key_Home)
+    assert wait_seek(app, win), "Home 复位超时"
+    assert pump(app, lambda: all(p.displayed_pts() is not None and p.displayed_pts() <= 0.05
+                                 for p in win.panes), 3), \
+        "Home 未复位到开头: %s" % [p.displayed_pts() for p in win.panes]
+    print("12. 复位按钮与 Home 键复位到 00:00 并暂停 OK")
+
+    # ---- 13. AB 对比按钮精简文案与宽度 ----
+    assert win.btn_split.text() == '⇔ AB', win.btn_split.text()
+    win.ensurePolished()
+    win.btn_split.ensurePolished()
+    w_split = win.btn_split.sizeHint().width()
+    assert w_split <= 80, "AB 按钮仍然过宽: %d px" % w_split
+    print("13. AB 按钮精简为「⇔ AB」, 建议宽度 %dpx OK" % w_split)
 
     win.close()
     app.processEvents()

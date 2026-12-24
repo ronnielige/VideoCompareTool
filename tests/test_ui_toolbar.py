@@ -48,7 +48,7 @@ print("   前 2 路初始帧 pts:", [round(p._disp[0], 3) for p in win.panes[:2]
 
 # ---- 2. 工具栏: 分割按钮文字 / 全屏按钮图标 / 无缩放 chip ----
 print("2. btn_split 文字:", repr(win.btn_split.text()))
-assert win.btn_split.text() == '⇔ AB 对比'
+assert win.btn_split.text() == '⇔ AB'
 print("   btn_fs 文字:", repr(win.btn_fs.text()))
 assert win.btn_fs.text() == '⛶'
 assert not hasattr(win, "zoom_label"), "缩放 chip 未删除"

@@ -46,8 +46,8 @@ print('2. 勾选 1 个 -> AB 按钮隐藏 OK')
 win.videos[1].checkbox.setChecked(True)
 win.rebuild_panes()
 assert btn.isVisibleTo(win), '勾选2个时 AB 按钮应显示'
-assert btn.text() == '⇔ AB 对比', btn.text()
-print('3. 勾选 2 个 -> AB 按钮显示, 文字「⇔ AB 对比」OK')
+assert btn.text() == '⇔ AB', btn.text()
+print('3. 勾选 2 个 -> AB 按钮显示, 文字「⇔ AB」OK')
 
 # 勾选 3 个
 win.videos[2].checkbox.setChecked(True)

@@ -44,7 +44,7 @@ if _THEME_PARENT not in sys.path:
 from ui_theme import ThemeController, build_qss, load_theme, transport_icon, get_colors
 
 APP_NAME = "视频对比工具"
-APP_VERSION = "1.0.0.4"     # 重大更新后由用户指定升级
+APP_VERSION = "1.0.0.5"     # 重大更新后由用户指定升级
 MAX_PANES = 9
 LOW_MEM_THRESHOLD_MB = 500   # 系统可用内存低于此值时新分屏暂不自动加载(等用户强行加载)
 FRAME_CACHE = 3          # 每路帧缓存上限(播放时解码线程领先上限)
@@ -412,11 +412,12 @@ _HELP_HTML = _HELP_STYLE + '''
 <li><b>添加视频</b>：点「打开视频」按钮，或直接把视频文件 / 文件夹拖进窗口（记住上次打开的目录）。</li>
 <li><b>切换分屏</b>：勾选左侧列表实时切换分屏，最多 9 路（3×3）；添加后自动勾选前两个直接进入对比。</li>
 <li><b>同步播放</b>：所有分屏帧级时间戳对齐，解码慢时自动等最慢一路，同步优先于实时。</li>
-<li><b>帧进 / 帧退</b>：← / → 快捷键或工具栏 ⟲⟳ 按钮，所有分屏等全部解码到齐后一次性同帧切换（单击分屏画面不再步进，避免误触）。<b>单分屏步进</b>：暂停时每个分屏右上角还有「⏮ / ⏭」两个小按钮，只让<b>该分屏</b>前进 / 后退一帧，其余分屏画面保持不动 —— 用于多路视频帧时间不完全对齐时手动逐帧对齐（播放中按钮自动隐藏）。</li>
+<li><b>帧进 / 帧退</b>：← / → 快捷键或工具栏 ⟲⟳ 按钮，所有分屏等全部解码到齐后一次性同帧切换（单击分屏画面不再步进，避免误触）。<b>单分屏步进</b>：暂停时每个分屏右上角还有「⏮ / ⏭」两个小按钮，只让<b>该分屏</b>前进 / 后退一帧，其余分屏画面保持不动 —— 用于多路视频帧时间不完全对齐时手动逐帧对齐（播放中按钮自动隐藏；连续点击 / 双击按钮会连续步进，不会触发画面缩放）。</li>
 <li><b>进度条</b>：拖动 / 点击后所有分屏跳到同一时间点；鼠标悬浮显示该位置的时间点，并提示当前可用的入/出点操作。</li>
 <li><b>片段循环对比</b>：进度条上<b>右键</b>设<b>入点</b>（橙线），再移位置<b>右键</b>设<b>出点</b>（蓝线），播放自动在两点间循环，便于反复对比某一段；已设满时再次右键=清除并重设。左键按住竖线可拖动微调位置；鼠标悬浮到竖线上，顶部出现 ✕ 操作条，点击可单独删除入点 / 出点或全部删除。全屏进度条同样支持。</li>
 <li><b>全屏控制条</b>：全屏模式下鼠标移到屏幕底部浮现播放 / 暂停与进度条，支持拖动 seek，移开后自动隐藏。</li>
-<li><b>AB 对比 (单屏)</b>：⇔ 按钮（恰好勾选 2 个视频时才会显示），两个视频合为一屏，拖中间分割线左右比较不同区域，滚轮 / 拖拽 / 双击同分屏。</li>
+<li><b>复位</b>：工具栏「↺ 复位」按钮（或 Home 键）让所有视频立即回到开头 00:00 并暂停。</li>
+<li><b>AB 对比 (单屏)</b>：工具栏「⇔ AB」按钮（恰好勾选 2 个视频时才会显示），两个视频合为一屏，拖中间分割线左右比较不同区域，滚轮 / 拖拽 / 双击同分屏。</li>
 <li><b>自动旋转</b>：带旋转元数据的视频（手机竖拍 / Rokid 眼镜等）自动转正显示，画面方向正常。</li>
 <li><b>缩放平移</b>：滚轮以鼠标为中心缩放，拖拽平移，所有分屏显示同一区域；双击在 适配 / 100% 间切换。</li>
 <li><b>跨屏准星</b>：鼠标所在分屏的内容位置，在其他分屏的相同内容点显示橙色定位准星（圆圈+十字），方便对齐比较。</li>
@@ -446,6 +447,7 @@ _HELP_HTML = _HELP_STYLE + '''
 <table>
 <tr><td class="k">空格</td><td>播放 / 暂停</td></tr>
 <tr><td class="k">← / →</td><td>后退 / 前进一帧（所有分屏同步）</td></tr>
+<tr><td class="k">Home</td><td>复位到开头（所有视频回到 00:00 并暂停）</td></tr>
 <tr><td class="k">滚轮</td><td>以鼠标为中心缩放</td></tr>
 <tr><td class="k">拖拽</td><td>平移画面</td></tr>
 <tr><td class="k">双击分屏</td><td>适配窗口 ↔ 100% 切换</td></tr>
@@ -1728,6 +1730,18 @@ class VideoPane(QWidget):
         self._pan_from = None
 
     def mouseDoubleClickEvent(self, ev):
+        # 快速连点分屏右上角帧进/帧退按钮时, Qt 会把第二次按下合并成双击
+        # 事件: 这里必须继续按"步进"处理, 否则会掉进下方的画面双击缩放逻辑,
+        # 把视角以按钮位置(多在画面外黑边)为锚点切到 100%, 所有分屏一起变黑。
+        if ev.button() == Qt.LeftButton:
+            hit = self._step_btn_hit(ev.position())
+            if hit is not None:
+                self._press_pos = None
+                self._pan_from = None
+                self._press_button = None
+                self._moved = False
+                self._step_cb(hit, self)
+                return
         if self._disp is None:
             return
         h, w = self._disp[1].shape[:2]
@@ -1738,6 +1752,9 @@ class VideoPane(QWidget):
             mx, my = ev.position().x(), ev.position().y()
             ix = cx + (mx - self.width() / 2.0) / zoom
             iy = cy + (my - self.height() / 2.0) / zoom
+            # 画面外留白处双击: 锚点夹回画面内容范围, 避免 100% 视角对着黑边
+            ix = clamp(ix, 0.0, w * v)
+            iy = clamp(iy, 0.0, h * v)
             self.vs.set_100(w * v, h * v, anchor=(ix, iy))
         else:
             self.vs.set_fit()
@@ -2680,6 +2697,12 @@ class CompareWindow(QMainWindow):
         b_next.clicked.connect(lambda: self.step(+1))
         tool.addWidget(b_next)
         self._btn_prev, self._btn_next = b_prev, b_next
+        self.btn_reset = QPushButton('↺ 复位')
+        self.btn_reset.setObjectName('btnReset')
+        self.btn_reset.setCursor(Qt.PointingHandCursor)
+        self.btn_reset.setToolTip('复位到开头: 所有视频回到 00:00 并暂停 (Home 键)')
+        self.btn_reset.clicked.connect(self.reset_all)
+        tool.addWidget(self.btn_reset)
         self.slider = SeekSlider(Qt.Horizontal)
         self.slider.win = self
         self.slider.setRange(0, 0)
@@ -2692,7 +2715,8 @@ class CompareWindow(QMainWindow):
         self.time_label.setObjectName('timeLabel')
         tool.addWidget(self.time_label)
         # 适配(F) / 100%(1) 按钮已移除, 快捷键 F / 1 与双击分屏切换仍可用
-        self.btn_split = QPushButton('⇔ AB 对比')
+        self.btn_split = QPushButton('⇔ AB')
+        self.btn_split.setObjectName('btnSplit')
         self.btn_split.setCheckable(True)
         # 仅恰好勾选 2 个视频时显示(其他时候隐藏), rebuild_panes 维护
         self.btn_split.setVisible(False)
@@ -2760,8 +2784,8 @@ class CompareWindow(QMainWindow):
         # 统一工具栏按钮高度: 全部垂直 Expanding, 取同一布局高度
         # (纯图标按钮 sizeHint 偏高, 文字按钮偏矮, 锁死任意高度都会错位)
         for b in (self.btn_toggle_left, self.btn_play, b_prev, b_next,
-                  self.btn_split, self.btn_fs, self.btn_score, self.btn_hw,
-                  b_help, self.btn_theme):
+                  self.btn_reset, self.btn_split, self.btn_fs, self.btn_score,
+                  self.btn_hw, b_help, self.btn_theme):
             sp = b.sizePolicy()
             sp.setVerticalPolicy(QSizePolicy.Expanding)
             b.setSizePolicy(sp)
@@ -2856,6 +2880,7 @@ class CompareWindow(QMainWindow):
         # 避免各分屏因解码快慢不同先后切换画面(割裂感)。
         # 超时兜底: 个别路长时间无帧时也强制刷新(保持旧画面不卡死 UI)。
         self._barrier_pending = None      # None=未激活; set(pane idx)=等待中
+        self._barrier_scope = None        # 本次 seek/步进涉及的分屏 idx 集合(单分屏步进只刷该屏)
         self._barrier_gen = None          # 当前栅栏对应的 seek 代数
         self._seek_gen = 0                # seek 请求代数计数(防旧通知错配)
         self._step_targets = {}           # 各路最近一次步进/seek 的目标 pts
@@ -2916,6 +2941,7 @@ class CompareWindow(QMainWindow):
         QShortcut(QKeySequence(Qt.Key_Space), self, self.toggle_play)
         QShortcut(QKeySequence(Qt.Key_Left), self, lambda: self.step(-1))
         QShortcut(QKeySequence(Qt.Key_Right), self, lambda: self.step(+1))
+        QShortcut(QKeySequence(Qt.Key_Home), self, self.reset_all)
         QShortcut(QKeySequence(Qt.Key_F11), self, self.toggle_fullscreen_mode)
         QShortcut(QKeySequence(Qt.Key_Escape), self, self._escape_pressed)
         QShortcut(QKeySequence(Qt.Key_F), self, self.vs.set_fit)
@@ -3603,12 +3629,18 @@ class CompareWindow(QMainWindow):
         迟到的路解码到齐后仍会触发一次刷新, 最终所有分屏停在最新帧。
         (连点帧进时若中途超时, 这是保证最后一帧不被吞掉的关键。)
         """
+        scope = self._barrier_scope
         if not keep_pending:
             self._barrier_pending = None
+            self._barrier_scope = None
             self._barrier_timer.stop()
             self._hide_seek_tip()            # 栅栏完成: 收起 seek 等待浮窗
         changed = []
         for p, m in self._active_panes():
+            # 单分屏步进只刷新被点的那一路: 全局时钟已推进到它的目标帧,
+            # 若让其他暂停分屏也 display_at(时钟) 会消费它们的预解码缓存而"跟着跳帧"
+            if scope is not None and p.idx not in scope:
+                continue
             if p.display_at(self._clock_t):
                 changed.append(p)
         if changed:
@@ -3978,6 +4010,13 @@ class CompareWindow(QMainWindow):
         if fresh:
             self._begin_start_barrier(fresh)
 
+    def reset_all(self):
+        """复位: 所有视频回到开头 00:00 并暂停 (工具栏「↺ 复位」/ Home)。"""
+        if not self._active_panes():
+            return
+        self.seek_all(0.0)
+        self.statusBar().showMessage('已复位到开头', 2000)
+
     def seek_all(self, t):
         """所有视频 seek 到时间 t(暂停状态下)。
 
@@ -4011,6 +4050,7 @@ class CompareWindow(QMainWindow):
         gen = self._seek_gen
         self._barrier_gen = gen
         self._barrier_pending = {p.idx for p in actives}
+        self._barrier_scope = {p.idx for p in actives}
         self._barrier_timer.start()
         self._resume_ok = False          # 跳转后不能再原地续播
         self._cancel_start_barrier()
